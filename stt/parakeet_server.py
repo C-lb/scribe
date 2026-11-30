@@ -16,6 +16,9 @@ the two runs at a time.
                   "committedThroughMs": int, "tentative": str}
                  Times are on the recording clock (startSample / 16 added).
                  Only one stream at a time; a second gets close code 4409.
+                 A text {"type": "finish"} finalises the stream, sends one last
+                 update with "final": true and committedThroughMs at all audio
+                 received, then closes 1000. A plain close drops the tail.
 
 `run()` raises Busy on a model whose stream is live, so /transcribe decodes on
 a second Model loaded from the same file (the weights are memory-mapped and
@@ -316,6 +319,17 @@ class LiveStream:
         self.native = engine.open_stream(self.vocabulary)
         return out
 
+    def finish(self) -> dict:
+        """The client's {"type": "finish"}: flush the right context and the
+        held-back word, and commit every sample received."""
+        self.native.finalize()
+        out = self._collect(final=True)
+        self.through_ms = max(self.through_ms,
+                              (self.base_sample + self.stream_samples) // SAMPLES_PER_MS)
+        live["committed_ms"] = self.through_ms
+        return {"committedWords": out, "committedThroughMs": self.through_ms,
+                "tentative": "", "final": True}
+
     def close(self) -> None:
         self.native.close()
 
@@ -382,9 +396,13 @@ def serve_stream(handler: "Handler") -> None:
                 if not frame.fin:
                     continue
                 if message_op == Opcode.TEXT:
-                    if current is not None:
-                        continue  # only the first text message means anything
                     config = json.loads(message)
+                    if current is not None:
+                        if config.get("type") == "finish":
+                            send_json(current.finish())
+                            proto.send_close(1000, "finished")
+                            break
+                        continue  # a second config means nothing
                     current = LiveStream(int(config.get("startSample") or 0),
                                          [str(t) for t in config.get("vocabulary") or []])
                     live.update(active=True, received_ms=current.through_ms,
@@ -392,6 +410,7 @@ def serve_stream(handler: "Handler") -> None:
                     log(f"stream open for {config.get('sessionId')} at sample {config.get('startSample')}")
                 elif current is None:
                     proto.send_close(1008, "send the config message first")
+                    break
                 else:
                     pcm = np.frombuffer(bytes(message), dtype="<f4")
                     send_json(current.feed(pcm))

@@ -197,3 +197,18 @@ def test_transcribe_rejects_bad_wav(server):
     with pytest.raises(urllib.error.HTTPError) as err:
         urllib.request.urlopen(req, timeout=5)
     assert err.value.code == 400
+
+
+def test_finish_flushes_tail_and_closes(server):
+    with open_stream(server) as ws:
+        replies = feed(ws, noise(1.2))
+        ws.send(json.dumps({"type": "finish"}))
+        last = json.loads(ws.recv(timeout=5))
+        with pytest.raises(ConnectionClosed) as closed:
+            ws.recv(timeout=5)
+    assert last["final"] is True
+    assert last["committedThroughMs"] >= 1200
+    words = words_of(replies) + last["committedWords"]
+    assert [w["text"] for w in words] == ["w1", "w2"]
+    assert last["committedWords"], "the held-back word comes with finish"
+    assert closed.value.rcvd.code == 1000
