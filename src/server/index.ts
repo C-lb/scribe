@@ -83,6 +83,16 @@ export function createApp(
         terms = category.terms ?? [];
       }
 
+      // Scribe records one lecture at a time, the rule restoreLiveSessions()
+      // applies at boot. Any session still live here lost its browser (a
+      // reload, a crash) and will never get its stop; left live it would
+      // lock the engine picker for good and be restored on every boot.
+      for (const other of sessions.values()) {
+        if (!other.isRecording) continue;
+        await other.abandon();
+        console.log(`[scribe] closed ${other.id}, left recording with no browser; a new recording started`);
+      }
+
       const session = await Session.create(config, deps, terms, categoryId ?? null);
       sessions.set(session.id, session);
 

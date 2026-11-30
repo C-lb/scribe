@@ -470,6 +470,20 @@ export class Session {
     }
   }
 
+  /**
+   * Marks a recording nobody will ever stop as over: a tab reloaded or
+   * crashed mid-lecture leaves its session live with no browser behind it,
+   * and while it is live the engine picker stays locked. No summary, no
+   * meta.json, the same "recording: false and nothing else" that
+   * closeStaleSession() does for a remnant on disk, but for the in-memory
+   * session too.
+   */
+  async abandon(): Promise<void> {
+    if (!this.recording) return;
+    this.recording = false;
+    await this.enqueue(() => this.writeState());
+  }
+
   async stop(): Promise<string> {
     // Chained onto the queue, not awaited-then-called-directly. Awaiting the
     // queue only guarantees this persist starts after everything queued so

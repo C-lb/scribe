@@ -374,6 +374,21 @@ describe("two sessions both marked live", () => {
     server.close();
   });
 
+  it("a new recording closes every session left live, in memory and on disk", async () => {
+    const { base, server, live, stale, dir } = await appWithTwoLiveSessions();
+    const { id } = await (await fetch(`${base}/api/sessions`, { method: "POST" })).json();
+    for (const old of [live, stale]) {
+      const state = JSON.parse(await readFile(path.join(dir, old, "session.json"), "utf8"));
+      expect(state.recording).toBe(false);
+    }
+    const body = await (await fetch(`${base}/api/library`)).json();
+    const rows: { id: string; live: boolean }[] = body.categories.flatMap(
+      (c: { sessions: { id: string; live: boolean }[] }) => c.sessions,
+    );
+    expect(rows.filter((r) => r.live).map((r) => r.id)).toEqual([id]);
+    server.close();
+  });
+
   it("reports the newest live session as the live one", async () => {
     const { base, server, live } = await appWithTwoLiveSessions();
     const body = await (await fetch(`${base}/api/library`)).json();
@@ -486,7 +501,7 @@ describe("engine routes", () => {
     };
     const server = createApp(config, deps, [], { engine, sessions, readPressure }).listen(0);
     const port = (server.address() as { port: number }).port;
-    return { base: `http://127.0.0.1:${port}`, server, dir };
+    return { base: `http://127.0.0.1:${port}`, server, dir, sessions, config, deps };
   }
 
   /** A stand-in sidecar that answers only /health, with whatever body the
@@ -538,6 +553,31 @@ describe("engine routes", () => {
     const res = await put(base, "whisper");
     expect(res.status).toBe(409);
     expect((await (await fetch(`${base}/api/engine`)).json()).current).toBe("parakeet");
+    server.close();
+  });
+
+  it("server: an abandoned live session does not lock the picker past the next recording", async () => {
+    const { base, server, dir, sessions, config, deps } = await appWithEngine();
+    // A tab that crashed mid-recording: restored on every boot, never stopped.
+    const abandoned = "2026-08-27-09-00-00";
+    await mkdir(path.join(dir, abandoned), { recursive: true });
+    await writeFile(
+      path.join(dir, abandoned, "session.json"),
+      JSON.stringify({
+        version: 1, id: abandoned, recording: true, audioSeconds: 0, failedChunks: 0,
+        silenceArtefacts: 0, lastSummarisedIndex: 0, categoryId: null, terms: [],
+      }),
+      "utf8",
+    );
+    sessions.set(abandoned, (await Session.restore(path.join(dir, abandoned), config, deps))!);
+    expect((await (await fetch(`${base}/api/engine`)).json()).locked).toBe(true);
+
+    const next = (await (await fetch(`${base}/api/sessions`, { method: "POST" })).json()).id;
+    await fetch(`${base}/api/sessions/${next}/stop`, { method: "POST" });
+    expect((await (await fetch(`${base}/api/engine`)).json()).locked).toBe(false);
+    expect((await put(base, "whisper")).status).toBe(200);
+    const state = JSON.parse(await readFile(path.join(dir, abandoned, "session.json"), "utf8"));
+    expect(state.recording).toBe(false);
     server.close();
   });
 
