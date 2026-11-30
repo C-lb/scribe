@@ -102,4 +102,37 @@ describe("StreamLines", () => {
     s.apply(upd([], 40000));
     await expect(p2).resolves.toBe("y");
   });
+
+  it("a repeated take of an already-taken span returns null, not an empty line", async () => {
+    const s = new StreamLines();
+    s.apply(upd([w("a", 100, 300)], 20000));
+    await expect(s.take(0, 20000, 5000)).resolves.toBe("a");
+    await expect(s.take(0, 20000, 5000)).resolves.toBeNull();
+  });
+
+  it("an older span taken after a newer one returns null", async () => {
+    const s = new StreamLines();
+    s.apply(upd([w("a", 100, 300), w("b", 21000, 21200)], 40000));
+    await expect(s.take(20000, 40000, 5000)).resolves.toBe("b");
+    await expect(s.take(0, 20000, 5000)).resolves.toBeNull();
+  });
+
+  it("a newer take resolving does not prune words an older pending take needs", async () => {
+    const s = new StreamLines();
+    const older = s.take(0, 40000, 5000);
+    const newer = s.take(20000, 30000, 5000);
+    s.apply(upd([w("x", 100, 200), w("y", 21000, 21100)], 30000));
+    await expect(newer).resolves.toBe("y");
+    s.apply(upd([], 40000));
+    await expect(older).resolves.toBe("x y");
+  });
+
+  it("a take after an earlier timeout still gets the words", async () => {
+    const s = new StreamLines();
+    const first = s.take(0, 20000, 5000);
+    await vi.advanceTimersByTimeAsync(5000);
+    await expect(first).resolves.toBeNull();
+    s.apply(upd([w("a", 100, 300)], 20000));
+    await expect(s.take(0, 20000, 5000)).resolves.toBe("a");
+  });
 });

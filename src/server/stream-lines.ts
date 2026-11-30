@@ -27,6 +27,7 @@ export class StreamLines {
   private horizon = -Infinity;
   private tentative = "";
   private takenThrough = 0;
+  private prunedBefore = 0;
   private pending = new Set<Pending>();
   private setTimer: typeof setTimeout;
 
@@ -61,6 +62,8 @@ export class StreamLines {
   }
 
   take(startMs: number, endMs: number, waitMs: number): Promise<string | null> {
+    // Words for a span below the prune floor are gone; null lets the caller fall back.
+    if (startMs < this.prunedBefore) return Promise.resolve(null);
     if (this.horizon >= endMs) return Promise.resolve(this.complete(startMs, endMs));
     return new Promise((resolve) => {
       const p: Pending = {
@@ -84,6 +87,7 @@ export class StreamLines {
     // Prune only what no pending or future in-order take needs.
     let floor = this.takenThrough;
     for (const p of this.pending) floor = Math.min(floor, p.startMs);
+    if (floor > this.prunedBefore) this.prunedBefore = floor;
     this.words = this.words.filter((w) => w.startMs >= floor);
     return text;
   }
