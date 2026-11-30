@@ -542,7 +542,10 @@ def watch_parent(parent_pid: int | None) -> None:
                 continue
         elif os.getppid() == parent:
             continue
-        log("parent server gone; exiting")
+        try:
+            log("parent server gone; exiting")
+        except OSError:
+            pass  # stderr was the dead parent's pipe; exit regardless
         os._exit(0)
 
 

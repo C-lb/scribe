@@ -104,11 +104,15 @@ def test_exits_when_the_parent_pid_is_gone():
     """`uv run` sits between Node and Python, so getppid() watches uv. Node
     passes its own pid; when that pid is gone the sidecar exits."""
     parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    # stderr is a pipe whose reader goes away with the parent, as Node's does:
+    # the "parent gone" log line then hits a broken pipe, and that must not
+    # stop the exit.
     proc = subprocess.Popen([sys.executable, str(SERVER), "--port", str(_free_port()),
-                             "--parent-pid", str(parent.pid)], stderr=subprocess.DEVNULL)
+                             "--parent-pid", str(parent.pid)], stderr=subprocess.PIPE)
     try:
         time.sleep(0.5)
         assert proc.poll() is None
+        proc.stderr.close()
         parent.kill()
         parent.wait()
         assert proc.wait(timeout=10) == 0

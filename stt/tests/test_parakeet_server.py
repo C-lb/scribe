@@ -250,3 +250,24 @@ def test_transcribe_refuses_a_request_with_an_origin(server):
     with pytest.raises(urllib.error.HTTPError) as refused:
         urllib.request.urlopen(request, timeout=5)
     assert refused.value.code == 403
+
+
+def test_exits_when_the_parent_pid_is_gone_even_with_stderr_closed():
+    """Node passes its pid; when Node dies its end of our stderr pipe goes
+    with it, so the "parent gone" log line raises BrokenPipeError. The
+    watchdog must still exit, or the orphan holds the port and the next
+    sidecar dies with EADDRINUSE."""
+    parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    proc = subprocess.Popen([sys.executable, str(SERVER), "--fake", "--port", str(free_port()),
+                             "--parent-pid", str(parent.pid)], stderr=subprocess.PIPE)
+    try:
+        time.sleep(0.5)
+        assert proc.poll() is None
+        proc.stderr.close()
+        parent.kill()
+        parent.wait()
+        assert proc.wait(timeout=10) == 0
+    finally:
+        parent.kill()
+        proc.kill()
+        proc.wait()
