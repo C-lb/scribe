@@ -240,7 +240,8 @@ class FakeStream:
         return ""
 
     def close(self) -> None:
-        pass
+        if os.environ.get("SCRIBE_FAKE_CLOSE_FAILS"):  # tests: a native close that raises
+            raise RuntimeError("fake close failed")
 
 
 class FakeEngine:
@@ -311,7 +312,10 @@ class LiveStream:
         out = self._collect(final=True)
         self.through_ms = max(self.through_ms,
                               (self.base_sample + self.stream_samples) // SAMPLES_PER_MS)
-        self.native.close()
+        # Dropped before closing, so a close or reopen that raises leaves
+        # nothing for close() to free twice.
+        native, self.native = self.native, None
+        native.close()
         self.base_sample += self.stream_samples
         log(f"stream restarted at {self.base_sample // SAMPLE_RATE}s to cap its memory")
         self.stream_samples = 0
@@ -331,7 +335,9 @@ class LiveStream:
                 "tentative": "", "final": True}
 
     def close(self) -> None:
-        self.native.close()
+        native, self.native = self.native, None
+        if native is not None:
+            native.close()
 
 
 def serve_stream(handler: "Handler") -> None:
@@ -427,10 +433,14 @@ def serve_stream(handler: "Handler") -> None:
         except OSError:
             pass
     finally:
-        if current is not None:
-            current.close()
-        live.update(active=False, received_ms=0, committed_ms=0)
-        stream_slot.release()
+        try:
+            if current is not None:
+                current.close()
+        except Exception as error:  # noqa: BLE001 - the slot must still be freed
+            log(f"stream close failed: {error}")
+        finally:
+            live.update(active=False, received_ms=0, committed_ms=0)
+            stream_slot.release()
 
 
 # --- HTTP ----------------------------------------------------------------------

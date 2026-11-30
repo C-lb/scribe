@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -44,11 +45,12 @@ def start_server():
     """Start the sidecar with --fake on a free port; returns the port."""
     procs = []
 
-    def start(*extra: str) -> int:
+    def start(*extra: str, env: dict | None = None) -> int:
         port = free_port()
         proc = subprocess.Popen(
             [sys.executable, str(SERVER), "--fake", "--port", str(port), *extra],
             stderr=subprocess.PIPE,
+            env={**os.environ, **(env or {})},
         )
         procs.append(proc)
         deadline = time.time() + 10
@@ -212,3 +214,14 @@ def test_finish_flushes_tail_and_closes(server):
     assert [w["text"] for w in words] == ["w1", "w2"]
     assert last["committedWords"], "the held-back word comes with finish"
     assert closed.value.rcvd.code == 1000
+
+
+def test_failed_close_frees_the_stream_slot(start_server):
+    """A native close that raises must not leave the slot held, or every
+    later /stream would get 4409 until the sidecar restarts."""
+    server = start_server(env={"SCRIBE_FAKE_CLOSE_FAILS": "1"})
+    with open_stream(server) as ws:
+        feed(ws, noise(0.5))
+    time.sleep(0.2)  # let the handler run its cleanup
+    with open_stream(server) as ws:
+        assert feed(ws, noise(0.5))
