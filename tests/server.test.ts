@@ -426,7 +426,7 @@ describe("same-origin gate on state-changing routes", () => {
 });
 
 describe("engine routes", () => {
-  async function appWithEngine() {
+  async function appWithEngine(stopMs = 0) {
     const dir = await mkdtemp(path.join(tmpdir(), "scribe-engine-"));
     const config = loadConfig({
       GROQ_API_KEY: "gsk_test",
@@ -434,7 +434,11 @@ describe("engine routes", () => {
       SCRIBE_SESSIONS_DIR: dir,
     } as NodeJS.ProcessEnv);
     const sessions = new Map<string, Session>();
-    const sidecar = () => ({ start: () => {}, stop: async () => {}, running: () => false });
+    const sidecar = () => ({
+      start: () => {},
+      stop: () => new Promise<void>((r) => setTimeout(r, stopMs)),
+      running: () => false,
+    });
     const files: Record<string, string> = {};
     const engine = createEngine({
       config,
@@ -512,6 +516,31 @@ describe("engine routes", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     const state = JSON.parse(await readFile(path.join(dir, id, "session.json"), "utf8"));
     expect(state.engine).toBe("parakeet");
+    server.close();
+  });
+
+  it("server: POST /api/sessions 409s while an engine switch is in flight", async () => {
+    const { base, server, dir } = await appWithEngine(100);
+    const switching = put(base, "whisper");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const refused = await fetch(`${base}/api/sessions`, { method: "POST" });
+    expect(refused.status).toBe(409);
+    expect((await switching).status).toBe(200);
+
+    const { id } = await (await fetch(`${base}/api/sessions`, { method: "POST" })).json();
+    await fetch(`${base}/api/sessions/${id}/chunk`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "audio/wav",
+        "X-Chunk-Index": "1",
+        "X-Chunk-Start-Ms": "0",
+        "X-Chunk-End-Ms": "20000",
+      },
+      body: Buffer.from("fake wav"),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const state = JSON.parse(await readFile(path.join(dir, id, "session.json"), "utf8"));
+    expect(state.engine).toBe("whisper");
     server.close();
   });
 });

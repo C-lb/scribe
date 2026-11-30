@@ -50,6 +50,13 @@ export function createApp(
   for (const s of restoredSessions) sessions.set(s.id, s);
 
   app.post("/api/sessions", express.json(), async (req, res) => {
+    // Held from here until the session is in the Map (and so counts as
+    // live): Session.create reads the engine, and a switch landing in
+    // between would leave it recording on an engine it did not record.
+    const release = options.engine ? options.engine.reserve() : () => {};
+    if (!release) {
+      return res.status(409).json({ error: "the engine is switching; try again in a moment" });
+    }
     try {
       // categoryId is optional: recording with no course picked stays exactly
       // as it was before this task, an unfiled session with an empty term list.
@@ -99,6 +106,8 @@ export function createApp(
     } catch (error) {
       console.error("[scribe] failed to create session:", error);
       res.status(500).json({ error: "internal error" });
+    } finally {
+      release();
     }
   });
 

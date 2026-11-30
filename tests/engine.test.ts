@@ -13,7 +13,7 @@ function config(env: Record<string, string> = {}) {
 }
 
 /** In-memory disk plus fake sidecars that record start/stop order. */
-function harness(opts: { libraryBuilt?: boolean; files?: Record<string, string> } = {}) {
+function harness(opts: { libraryBuilt?: boolean; files?: Record<string, string>; stopMs?: number } = {}) {
   const files: Record<string, string> = { ...(opts.files ?? {}) };
   const order: string[] = [];
   const sidecars = new Map<string, { start: () => void; stop: () => Promise<void>; running: () => boolean }>();
@@ -29,7 +29,7 @@ function harness(opts: { libraryBuilt?: boolean; files?: Record<string, string> 
       stop: async () => {
         order.push(`stop ${kind}`);
         // Exit lands a tick later, as a real child's would.
-        await new Promise((r) => setTimeout(r, 5));
+        await new Promise((r) => setTimeout(r, opts.stopMs ?? 5));
         up = false;
         order.push(`exited ${kind}`);
       },
@@ -153,5 +153,47 @@ describe("createEngine", () => {
   it("engine: rejects an unknown engine", async () => {
     const engine = createEngine({ config: config(), sessionsLive: () => false, ...harness().deps });
     await expect(engine.set("voicebox" as never)).rejects.toThrow(/unknown engine/);
+  });
+
+  it("engine: a session cannot start while a switch is in flight", async () => {
+    const h = harness({ stopMs: 50 });
+    const engine = createEngine({ config: config(), sessionsLive: () => false, ...h.deps });
+    engine.start();
+    const switching = engine.set("whisper");
+    // The old sidecar is still stopping: a session reserved now would
+    // capture parakeet and then record on whisper.
+    expect(engine.reserve()).toBeNull();
+    await switching;
+    const release = engine.reserve();
+    expect(release).toBeTypeOf("function");
+    release!();
+  });
+
+  it("engine: a held session start blocks a switch", async () => {
+    const h = harness();
+    const engine = createEngine({ config: config(), sessionsLive: () => false, ...h.deps });
+    const release = engine.reserve()!;
+    await expect(engine.set("whisper")).rejects.toBeInstanceOf(EngineLocked);
+    release();
+    await engine.set("whisper");
+    expect(engine.current()).toBe("whisper");
+  });
+
+  it("engine: a queued set re-checks the lock when it runs, not when it was called", async () => {
+    const h = harness({ stopMs: 50 });
+    let live = false;
+    const engine = createEngine({ config: config(), sessionsLive: () => live, ...h.deps });
+    engine.start();
+    const first = engine.set("whisper");
+    const second = engine.set("groq");
+    // A session goes live (restored, or started by some other path) while
+    // the first switch is still waiting for parakeet to exit.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(h.order).toContain("stop parakeet");
+    live = true;
+    await first;
+    await expect(second).rejects.toBeInstanceOf(EngineLocked);
+    expect(engine.current()).toBe("whisper");
+    expect(h.order).not.toContain("stop whisper");
   });
 });

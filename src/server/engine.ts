@@ -64,6 +64,14 @@ export interface EngineManager {
   streaming(): boolean;
   options(): EngineOption[];
   set(engine: Engine): Promise<void>;
+  /**
+   * Holds the engine still while a session is being created, so a switch
+   * cannot land between the session reading current() and it going live.
+   * Returns a release function, or null while a switch is in flight (the
+   * caller should refuse the session start). A switch requested while any
+   * hold is out throws EngineLocked.
+   */
+  reserve(): (() => void) | null;
   /** Starts the current engine's sidecar, if it has one. */
   start(): void;
   /** Stops whichever sidecar is running and waits for it to exit. */
@@ -161,10 +169,18 @@ export function createEngine(deps: EngineDeps): EngineManager {
   // Switches run one at a time, so two quick PUTs cannot interleave a stop
   // and a start and leave two sidecars fighting over the port.
   let switching: Promise<void> = Promise.resolve();
+  /** Accepted set() calls whose swap has not finished. */
+  let inFlight = 0;
+  /** Session starts in progress (see reserve()). */
+  let holds = 0;
+  const locked = () => holds > 0 || sessionsLive();
 
   const isLocal = (e: Engine): e is LocalKind => e !== "groq";
 
   async function swap(next: Engine): Promise<void> {
+    // Checked again here, not only in set(): a queued switch runs after the
+    // one ahead of it, and a session may have gone live in between.
+    if (locked()) throw new EngineLocked();
     if (next !== chosen) {
       const previous = chosen;
       if (isLocal(previous)) await sidecarFor(previous).stop();
@@ -183,14 +199,28 @@ export function createEngine(deps: EngineDeps): EngineManager {
     if (!isEngine(next)) {
       return Promise.reject(new EngineUnavailable(`unknown engine ${JSON.stringify(next)}`));
     }
-    if (sessionsLive()) return Promise.reject(new EngineLocked());
+    if (locked()) return Promise.reject(new EngineLocked());
     const option = options().find((o) => o.id === next)!;
     if (!option.available) {
       return Promise.reject(new EngineUnavailable(`${next} is unavailable: ${option.reason}`));
     }
-    const run = switching.then(() => swap(next));
+    inFlight += 1;
+    const run = switching.then(() => swap(next)).finally(() => {
+      inFlight -= 1;
+    });
     switching = run.catch(() => {});
     return run;
+  }
+
+  function reserve(): (() => void) | null {
+    if (inFlight > 0) return null;
+    holds += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      holds -= 1;
+    };
   }
 
   const clients: Record<LocalKind, Transcriber> = {
@@ -217,6 +247,7 @@ export function createEngine(deps: EngineDeps): EngineManager {
     streaming: () => chosen === "parakeet" && config.streamEnabled,
     options,
     set,
+    reserve,
     start() {
       started = true;
       if (isLocal(chosen)) sidecarFor(chosen).start();
