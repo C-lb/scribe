@@ -12,12 +12,29 @@ import { joinWavs } from "./wav-join.js";
 import type { RunningSummary } from "./claude.js";
 import { appendFlagsSection } from "./claude.js";
 import { chunkFileName, CHUNK_FILE_PATTERN } from "../shared/filename.js";
+import { StreamLines } from "./stream-lines.js";
 
 /** Groq whisper-large-v3-turbo list price, USD per hour of audio. */
 const GROQ_USD_PER_AUDIO_HOUR = 0.04;
 
+/** How long a chunk waits for the stream's commit horizon to pass its end
+ *  before it is transcribed by the fallback instead. */
+const STREAM_WAIT_MS = 5000;
+
+type TranscribeInput = { audio: Buffer; prompt?: string; vocabulary?: string[] };
+
 export interface SessionDeps {
-  transcribe(input: { audio: Buffer; prompt?: string; vocabulary?: string[] }): Promise<string>;
+  transcribe(input: TranscribeInput): Promise<string>;
+  /** For a chunk the stream did not cover (stt.ts routes it). Absent, a
+   *  streaming session falls back to transcribe. */
+  fallback?(input: TranscribeInput): Promise<string>;
+  /** Read once per session, at create or restore: true gives the session its
+   *  own StreamLines. index.ts wires it to engine.streaming(). */
+  streaming?: () => boolean;
+  /** A ready-made StreamLines, taking precedence over streaming(). Tests use
+   *  it; the shared deps object in index.ts must never carry one, since every
+   *  session would then share the same stream. */
+  stream?: StreamLines;
   running(transcript: string, previous: RunningSummary | null): Promise<RunningSummary>;
   final(transcript: string): Promise<string>;
   now?: () => number;
@@ -58,6 +75,9 @@ export class Session {
   /** Filled in Task 4. Persisted on every write so a flag survives a restart. */
   private flags: TranscriptFlag[] = [];
   private engine: Engine | null = null;
+  /** This recording's Parakeet stream, when the engine streams. Task 7's
+   *  WebSocket relay feeds it via sessions.get(id)?.stream. */
+  readonly stream: StreamLines | undefined;
 
   get isRecording(): boolean {
     return this.recording;
@@ -79,6 +99,10 @@ export class Session {
   ) {
     this.transcript = new Transcript(path.join(dir, "transcript.md"));
     this.lastSummaryAt = this.now();
+    // A restored session gets a fresh, empty one too: the browser reopens the
+    // stream after a restart, and until it does each take() times out into
+    // the fallback.
+    this.stream = deps.stream ?? (deps.streaming?.() ? new StreamLines() : undefined);
   }
 
   private now(): number {
@@ -205,17 +229,9 @@ export class Session {
 
       this.audioSeconds += (endMs - startMs) / 1000;
 
-      // Terms go in front of the trailing transcript, not instead of it.
-      // Whisper's prompt is a bias, not a rule, and the tail is what keeps a
-      // sentence continuous across a chunk boundary.
-      const prefix = promptPrefix(this.terms);
-      const tail = this.transcript.tail(200);
-      const prompt = [prefix, tail].filter(Boolean).join(" ") || undefined;
       let line;
       try {
-        // Parakeet takes no prompt; it gets the same terms as vocabulary.
-        const vocabulary = this.terms.length > 0 ? this.terms : undefined;
-        const raw = await this.deps.transcribe({ audio: input.audio, prompt, vocabulary });
+        const raw = await this.transcribeChunk(input);
         // Corrected here rather than at read time, so a drifted term never
         // reaches the next chunk's bias prompt. That feedback loop is what
         // turned one bad "RAF" into every later chunk saying "RAF".
@@ -268,6 +284,30 @@ export class Session {
       // Last line of defence. Recording continues regardless of what broke.
       console.error(`[scribe] chunk ${index} handling failed:`, error);
     }
+  }
+
+  /**
+   * The stream's committed words for this span when it has them, else a
+   * transcription. A null take() (stream late, lost or never connected) goes
+   * to the fallback; "" is a genuinely silent span and is used as is.
+   */
+  private async transcribeChunk(input: { startMs: number; endMs: number; audio: Buffer }): Promise<string> {
+    if (this.stream) {
+      const streamed = await this.stream.take(input.startMs, input.endMs, STREAM_WAIT_MS);
+      if (streamed !== null) return streamed;
+    }
+    // Built only here, off the stream path: the stream needs no bias prompt.
+    // Terms go in front of the trailing transcript, not instead of it.
+    // Whisper's prompt is a bias, not a rule, and the tail is what keeps a
+    // sentence continuous across a chunk boundary.
+    const prefix = promptPrefix(this.terms);
+    const tail = this.transcript.tail(200);
+    const prompt = [prefix, tail].filter(Boolean).join(" ") || undefined;
+    // Parakeet takes no prompt; it gets the same terms as vocabulary.
+    const vocabulary = this.terms.length > 0 ? this.terms : undefined;
+    const request = { audio: input.audio, prompt, vocabulary };
+    if (this.stream && this.deps.fallback) return this.deps.fallback(request);
+    return this.deps.transcribe(request);
   }
 
   /**

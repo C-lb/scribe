@@ -77,4 +77,31 @@ describe("createTranscriber", () => {
     await t.transcribe({ audio });
     expect(d.log.mock.calls[0][0]).toMatch(/local Parakeet/);
   });
+
+  it("fallback prefers Groq when a key is set", async () => {
+    const d = fakes({ localUp: true });
+    const t = createTranscriber({ sttEngine: "auto" }, { ...d, current: () => "parakeet" });
+    const input = { audio, prompt: "tail", vocabulary: ["EBITDA"] };
+    expect(await t.fallback(input)).toBe("from groq");
+    expect(d.groq!.transcribe).toHaveBeenCalledWith(input);
+    expect(d.local.transcribe).not.toHaveBeenCalled();
+    expect(t.lastEngine()).toBe("groq");
+  });
+
+  it("fallback uses local when groq is null", async () => {
+    const d = fakes({ localUp: true, groq: false });
+    const t = createTranscriber({ sttEngine: "auto" }, { ...d, current: () => "parakeet" });
+    const input = { audio, prompt: "tail", vocabulary: ["EBITDA"] };
+    expect(await t.fallback(input)).toBe("from local");
+    expect(d.local.transcribe).toHaveBeenCalledWith(input);
+    expect(t.lastEngine()).toBe("local");
+  });
+
+  it("fallback stays local under SCRIBE_STT=local even with a Groq key", async () => {
+    const d = fakes({ localUp: true });
+    const t = createTranscriber({ sttEngine: "local" }, { ...d, current: () => "parakeet" });
+    expect(await t.fallback({ audio })).toBe("from local");
+    expect(d.groq!.transcribe).not.toHaveBeenCalled();
+  });
 });
+

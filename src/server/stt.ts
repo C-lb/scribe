@@ -7,6 +7,18 @@ export interface Transcriber {
   transcribe(input: TranscribeInput): Promise<string>;
 }
 
+/** What createTranscriber returns: the per-chunk router plus the stream's fallback. */
+export interface SttRouter extends Transcriber {
+  /**
+   * For a chunk the Parakeet stream did not cover in time. Groq when a key
+   * is set (the local sidecar may be the thing that just died) and
+   * SCRIBE_STT is not "local", otherwise whichever local sidecar is current.
+   */
+  fallback(input: TranscribeInput): Promise<string>;
+  /** Engine that handled the most recent chunk, or null before the first. */
+  lastEngine(): SttResolved | null;
+}
+
 export interface SttDeps {
   /** null when SCRIBE_STT=local and no Groq key was given. */
   groq: Transcriber | null;
@@ -34,7 +46,7 @@ export type SttResolved = "groq" | "local";
  * already counts a failed chunk and carries on, and quietly re-sending audio
  * to the cloud after a real local error is not this file's call to make.
  */
-export function createTranscriber(config: Pick<Config, "sttEngine">, deps: SttDeps) {
+export function createTranscriber(config: Pick<Config, "sttEngine">, deps: SttDeps): SttRouter {
   const log = deps.log ?? ((m: string) => console.info(`[scribe] ${m}`));
   const current = deps.current ?? ((): Engine => (config.sttEngine === "groq" ? "groq" : "whisper"));
   let last: SttResolved | null = null;
@@ -89,9 +101,19 @@ export function createTranscriber(config: Pick<Config, "sttEngine">, deps: SttDe
     }
   }
 
+  async function fallback(input: TranscribeInput): Promise<string> {
+    // SCRIBE_STT=local means audio never leaves the machine, key or no key.
+    if (deps.groq && config.sttEngine !== "local") {
+      last = "groq";
+      return deps.groq.transcribe(input);
+    }
+    last = "local";
+    return deps.local.transcribe(input);
+  }
+
   return {
     transcribe,
-    /** Engine that handled the most recent chunk, or null before the first. */
+    fallback,
     lastEngine: (): SttResolved | null => last,
   };
 }

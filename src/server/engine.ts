@@ -10,7 +10,7 @@ import {
   type LocalKind,
   type Sidecar,
 } from "./local-stt.js";
-import { createTranscriber, type Transcriber } from "./stt.js";
+import { createTranscriber, type SttRouter, type Transcriber } from "./stt.js";
 
 /**
  * The engine picker: which of Parakeet, Whisper or Groq transcribes, and the
@@ -76,7 +76,7 @@ export interface EngineManager {
   start(): void;
   /** Stops whichever sidecar is running and waits for it to exit. */
   stop(): Promise<void>;
-  transcriber: Transcriber;
+  transcriber: SttRouter;
 }
 
 /** Beside the sessions folder, not in it: the library code treats every

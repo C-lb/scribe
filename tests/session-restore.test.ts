@@ -4,6 +4,7 @@ import path from "node:path";
 import { Session, restoreLiveSessions } from "../src/server/session.js";
 import { createApp } from "../src/server/index.js";
 import { testConfig, okDeps } from "./fixtures.js";
+import { StreamLines } from "../src/server/stream-lines.js";
 
 describe("session state on disk", () => {
   it("writes session.json as the recording runs", async () => {
@@ -179,4 +180,25 @@ describe("boot-time restore of a crashed recording", () => {
 
     expect(deps.running.mock.calls.at(-1)?.[1]).toEqual(saved);
   });
+
+  // The browser reopens the stream after a restart (Task 8), so a restored
+  // recording gets a fresh, empty StreamLines whenever the engine streams.
+  // Until the stream reconnects, take() times out and the chunk falls back.
+  it("gives a restored recording a fresh StreamLines only when the engine is streaming", async () => {
+    const config = await testConfig();
+    // Seeded without a stream so this chunk does not wait on one.
+    const first = await Session.create(config, okDeps());
+    await first.ingestChunk({ index: 0, startMs: 0, endMs: 20_000, audio: Buffer.alloc(0) });
+
+    const on = await Session.restore(first.dir, config, { ...okDeps(), streaming: () => true });
+    expect(on!.stream).toBeInstanceOf(StreamLines);
+    expect(on!.stream!.live).toEqual({ committed: "", tentative: "" });
+
+    const off = await Session.restore(first.dir, config, { ...okDeps(), streaming: () => false });
+    expect(off!.stream).toBeUndefined();
+
+    const [viaScan] = await restoreLiveSessions(config, { ...okDeps(), streaming: () => true });
+    expect(viaScan.stream).toBeInstanceOf(StreamLines);
+  });
 });
+

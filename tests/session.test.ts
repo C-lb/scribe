@@ -5,6 +5,7 @@ import { Session } from "../src/server/session.js";
 import type { SessionDeps } from "../src/server/session.js";
 import type { ScribeEvent } from "../src/server/events.js";
 import { testConfig, okDeps } from "./fixtures.js";
+import { StreamLines } from "../src/server/stream-lines.js";
 
 const chunk = (index: number) => ({
   index,
@@ -347,5 +348,163 @@ describe("Session", () => {
     // The audio is kept too, once the directory is back: losing it is allowed,
     // losing it forever is not.
     expect((await stat(path.join(session.dir, "audio", "0002.wav"))).isFile()).toBe(true);
+  });
+});
+
+describe("Session with a Parakeet stream", () => {
+  // Fires the take() timeout on the next macrotask instead of after 5s, so a
+  // stream that never answers falls back without fake timers.
+  const quickStream = () =>
+    new StreamLines({ setTimer: ((fn: () => void) => setTimeout(fn, 0)) as unknown as typeof setTimeout });
+
+  // Commits one word per chunk at the chunk's start, horizon past its end.
+  const commit = (stream: StreamLines, index: number, text: string) =>
+    stream.apply({
+      committedWords: [{ text, startMs: (index - 1) * 20_000 + 100, endMs: (index - 1) * 20_000 + 500 }],
+      committedThroughMs: index * 20_000,
+      tentative: "",
+    });
+
+  const transcriptLines = async (dir: string) =>
+    JSON.parse(await readFile(path.join(dir, "transcript.json"), "utf8")).lines as {
+      index: number;
+      text: string;
+      failed: boolean;
+    }[];
+
+  it("stream text becomes the line and transcribe is not called", async () => {
+    const stream = quickStream();
+    const fallback = vi.fn().mockResolvedValue("from fallback");
+    const { session, dir } = await makeSession({ stream, fallback });
+    commit(stream, 1, "streamed words");
+
+    await session.ingestChunk(chunk(1));
+
+    expect((await transcriptLines(dir)).map((l) => l.text)).toEqual(["streamed words"]);
+    expect(session.stream).toBe(stream);
+  });
+
+  it("does not call transcribe or fallback when the stream answers", async () => {
+    const stream = quickStream();
+    const fallback = vi.fn().mockResolvedValue("from fallback");
+    const transcribe = vi.fn().mockResolvedValue("from transcribe");
+    const { session } = await makeSession({ stream, fallback, transcribe });
+    commit(stream, 1, "streamed words");
+
+    await session.ingestChunk(chunk(1));
+
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it("stream text still passes through correct() and filterChunkText()", async () => {
+    const config = await testConfig({ SCRIBE_SUMMARY_INTERVAL_MINUTES: "0" });
+    const stream = quickStream();
+    const session = await Session.create(config, { ...okDeps(), stream }, ["EBITDA"]);
+    commit(stream, 1, "the ebitda margin");
+    // A whole-chunk silence artefact from the stream is dropped like Whisper's.
+    commit(stream, 2, "Thank you.");
+    commit(stream, 3, "next");
+
+    await session.ingestChunk(chunk(1));
+    await session.ingestChunk(chunk(2));
+    await session.ingestChunk(chunk(3));
+
+    const lines = await transcriptLines(session.dir);
+    expect(lines.map((l) => [l.index, l.text])).toEqual([
+      [1, "the EBITDA margin"],
+      [3, "next"],
+    ]);
+  });
+
+  it("take() null -> fallback() is called with the chunk audio and the rolling prompt", async () => {
+    const config = await testConfig({ SCRIBE_SUMMARY_INTERVAL_MINUTES: "0" });
+    const stream = quickStream();
+    const fallback = vi.fn().mockResolvedValue("fell back");
+    const transcribe = vi.fn().mockResolvedValue("never");
+    const session = await Session.create(config, { ...okDeps(), stream, fallback, transcribe }, ["EBITDA"]);
+    commit(stream, 1, "first line");
+    await session.ingestChunk(chunk(1));
+
+    // Nothing committed for chunk 2: take() times out with null.
+    const audio = Buffer.from("chunk two wav");
+    await session.ingestChunk({ ...chunk(2), audio });
+
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(fallback).toHaveBeenCalledTimes(1);
+    const input = fallback.mock.calls[0][0];
+    expect(input.audio).toBe(audio);
+    expect(input.prompt).toContain("EBITDA");
+    expect(input.prompt).toContain("first line");
+    expect(input.vocabulary).toEqual(["EBITDA"]);
+    expect((await transcriptLines(session.dir)).map((l) => l.text)).toEqual(["first line", "fell back"]);
+  });
+
+  it("sidecar dies mid-stream -> each later chunk gets exactly one line via fallback", async () => {
+    const stream = quickStream();
+    let n = 0;
+    const fallback = vi.fn(async () => `fallback ${++n}`);
+    const transcribe = vi.fn().mockResolvedValue("never");
+    const { session, dir } = await makeSession({ stream, fallback, transcribe });
+    commit(stream, 1, "live");
+    await session.ingestChunk(chunk(1));
+
+    stream.reset();
+    await session.ingestChunk(chunk(2));
+    await session.ingestChunk(chunk(3));
+    await session.ingestChunk(chunk(4));
+
+    expect(fallback).toHaveBeenCalledTimes(3);
+    expect(transcribe).not.toHaveBeenCalled();
+    expect((await transcriptLines(dir)).map((l) => [l.index, l.text])).toEqual([
+      [1, "live"],
+      [2, "fallback 1"],
+      [3, "fallback 2"],
+      [4, "fallback 3"],
+    ]);
+  });
+
+  it("silent chunk with a healthy stream -> empty text, fallback not called", async () => {
+    // Today an empty transcription becomes the inaudible placeholder without
+    // counting as a failed chunk. A silent stream span must match that.
+    const plain = await makeSession({ transcribe: vi.fn().mockResolvedValue("") });
+    await plain.session.ingestChunk(chunk(1));
+    const [expected] = await transcriptLines(plain.dir);
+    const expectedState = JSON.parse(await readFile(path.join(plain.dir, "session.json"), "utf8"));
+
+    const stream = quickStream();
+    const fallback = vi.fn().mockResolvedValue("should not be used");
+    const { session, dir } = await makeSession({ stream, fallback });
+    stream.apply({ committedWords: [], committedThroughMs: 20_000, tentative: "" });
+
+    await session.ingestChunk(chunk(1));
+
+    expect(fallback).not.toHaveBeenCalled();
+    expect(await transcriptLines(dir)).toEqual([expected]);
+    const state = JSON.parse(await readFile(path.join(dir, "session.json"), "utf8"));
+    expect(state.failedChunks).toBe(expectedState.failedChunks);
+    expect(state.silenceArtefacts).toBe(expectedState.silenceArtefacts);
+  });
+
+  it("gets its own StreamLines when the engine is streaming, and none otherwise", async () => {
+    const on = await makeSession({ streaming: () => true });
+    const on2 = await makeSession({ streaming: () => true });
+    const off = await makeSession({ streaming: () => false });
+    const absent = await makeSession();
+
+    expect(on.session.stream).toBeInstanceOf(StreamLines);
+    expect(on2.session.stream).toBeInstanceOf(StreamLines);
+    expect(on.session.stream).not.toBe(on2.session.stream);
+    expect(off.session.stream).toBeUndefined();
+    expect(absent.session.stream).toBeUndefined();
+  });
+
+  it("without a stream, chunks still go through transcribe, not fallback", async () => {
+    const fallback = vi.fn().mockResolvedValue("never");
+    const transcribe = vi.fn().mockResolvedValue("plain");
+    const { session } = await makeSession({ fallback, transcribe });
+    await session.ingestChunk(chunk(1));
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(fallback).not.toHaveBeenCalled();
   });
 });
