@@ -217,6 +217,11 @@ export function createEngine(deps: EngineDeps): EngineManager {
       chosen = next;
       if (started && isLocal(next)) sidecarFor(next).start();
       log(`speech-to-text switched to ${engineLabel(next)}`);
+    } else if (started && isLocal(next) && !sidecarFor(next).running()) {
+      // Picking the engine already chosen brings back a sidecar that died
+      // and is not coming back on its own.
+      sidecarFor(next).start();
+      log(`${engineLabel(next)} was not running; starting it`);
     }
     try {
       await writeFile(file, `${JSON.stringify({ engine: next })}\n`);

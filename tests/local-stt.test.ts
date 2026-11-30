@@ -264,5 +264,73 @@ describe("createLocalSttSidecar", () => {
     sidecar.start();
     child.emit("exit", 1, null);
     expect(log.mock.calls.at(-1)?.[0]).toMatch(/exited \(1\)/);
+    expect(log.mock.calls.at(-1)?.[0]).not.toMatch(/until Scribe restarts/);
+    void sidecar.stop();
+  });
+
+  describe("restart after a crash", () => {
+    afterEach(() => vi.useRealTimers());
+
+    function crashing() {
+      vi.useFakeTimers();
+      const children: ReturnType<typeof fakeChild>[] = [];
+      const spawn = vi.fn(() => {
+        const c = fakeChild();
+        children.push(c);
+        return c;
+      });
+      const log = vi.fn();
+      const sidecar = createLocalSttSidecar("whisper", sidecarConfig, { spawn: spawn as never, log });
+      return { spawn, children, log, sidecar };
+    }
+
+    it("restarts an unexpected exit with backoff 2 s, 5 s, 15 s, then 15 s", async () => {
+      const { spawn, children, log, sidecar } = crashing();
+      sidecar.start();
+      for (const delay of [2000, 5000, 15000, 15000]) {
+        const before = spawn.mock.calls.length;
+        children.at(-1)!.emit("exit", 1, null);
+        expect(sidecar.running()).toBe(false);
+        expect(log.mock.calls.at(-1)?.[0]).toMatch(new RegExp(`restarting in ${delay / 1000} s`));
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(spawn.mock.calls.length).toBe(before);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(spawn.mock.calls.length).toBe(before + 1);
+        expect(sidecar.running()).toBe(true);
+      }
+      void sidecar.stop();
+    });
+
+    it("resets the backoff once a sidecar has stayed up for a minute", async () => {
+      const { spawn, children, sidecar } = crashing();
+      sidecar.start();
+      children.at(-1)!.emit("exit", 1, null);
+      await vi.advanceTimersByTimeAsync(2000);
+      children.at(-1)!.emit("exit", 1, null);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(spawn).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(60_000); // healthy for a minute
+      children.at(-1)!.emit("exit", 1, null);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(spawn).toHaveBeenCalledTimes(4);
+      void sidecar.stop();
+    });
+
+    it("does not restart after stop(), and stop() cancels a pending restart", async () => {
+      const { spawn, children, sidecar } = crashing();
+      sidecar.start();
+      const stopped = sidecar.stop();
+      children[0].emit("exit", null, "SIGTERM");
+      await stopped;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(spawn).toHaveBeenCalledTimes(1);
+
+      sidecar.start();
+      children[1].emit("exit", 1, null);
+      await sidecar.stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(spawn).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 });

@@ -130,6 +130,11 @@ const TRANSCRIBE_CPP = "transcribe-cpp==0.5.2";
 
 /** How long stop() waits after SIGTERM before it sends SIGKILL. */
 const KILL_AFTER_MS = 5000;
+/** Waits before restarting a sidecar that exited on its own: one per crash
+ *  in a row, the last repeating. */
+const RESTART_BACKOFF_MS = [2000, 5000, 15000];
+/** A sidecar up this long before it exits starts the backoff over. */
+const HEALTHY_AFTER_MS = 60_000;
 
 export interface SidecarDeps {
   spawn?: typeof spawn;
@@ -192,8 +197,15 @@ export function createLocalSttSidecar(
   /** Resolves when the current child exits; stop() hands it out. */
   let exited: Promise<void> = Promise.resolve();
   let stopping = false;
+  let restartTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Crashes in a row, for the backoff. */
+  let crashes = 0;
 
   function start(): void {
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
     if (child) return;
     if (kind === "parakeet" && !exists(TRANSCRIBE_LIBRARY_PATH)) {
       log(`${label} needs the transcribe.cpp library; build it with stt/build_transcribe.sh`);
@@ -214,6 +226,7 @@ export function createLocalSttSidecar(
       env,
     });
     child = current;
+    const spawnedAt = Date.now();
     exited = new Promise((resolve) => {
       current.once("exit", () => resolve());
       // A spawn that never started (no uv) emits error and no exit.
@@ -238,12 +251,28 @@ export function createLocalSttSidecar(
 
     current.on("exit", (code, signal) => {
       if (child === current) child = null;
-      if (!stopping) log(`${label} exited (${signal ?? code}); chunks go to Groq until Scribe restarts`);
+      if (stopping) return;
+      // A crash mid-lecture: bring it back, or with no Groq key every later
+      // chunk fails. Chunks in the gap take the usual unavailable path.
+      if (Date.now() - spawnedAt >= HEALTHY_AFTER_MS) crashes = 0;
+      const delay = RESTART_BACKOFF_MS[Math.min(crashes, RESTART_BACKOFF_MS.length - 1)];
+      crashes += 1;
+      log(`${label} exited (${signal ?? code}); restarting in ${delay / 1000} s`);
+      restartTimer = setTimeout(() => {
+        restartTimer = null;
+        if (!stopping) start();
+      }, delay);
+      restartTimer.unref?.();
     });
   }
 
   function stop(): Promise<void> {
     stopping = true;
+    crashes = 0;
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
     const current = child;
     child = null;
     if (!current) return exited;

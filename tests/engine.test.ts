@@ -131,6 +131,19 @@ describe("createEngine", () => {
     await expect(engine.set("groq")).rejects.toThrow(/unavailable/);
   });
 
+  it("engine: set(same engine) starts its sidecar when it is not running", async () => {
+    const h = harness();
+    const engine = createEngine({ config: config(), sessionsLive: () => false, ...h.deps });
+    engine.start();
+    const sidecar = h.sidecarFor.mock.results[0].value;
+    await sidecar.stop(); // crashed, or gave up
+    await engine.set("parakeet");
+    expect(h.order).toEqual(["start parakeet", "stop parakeet", "exited parakeet", "start parakeet"]);
+    // Running: picking it again does nothing.
+    await engine.set("parakeet");
+    expect(h.order).toHaveLength(4);
+  });
+
   it("engine: set stops the old sidecar before starting the new one", async () => {
     const h = harness();
     const engine = createEngine({ config: config(), sessionsLive: () => false, ...h.deps });
