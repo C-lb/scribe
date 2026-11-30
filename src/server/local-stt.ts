@@ -41,7 +41,7 @@ export function createLocalSttClient(
   kind: LocalKind = "whisper",
 ) {
   const label = localLabel(kind);
-  async function once(input: TranscribeInput): Promise<string> {
+  async function once(input: TranscribeInput, signal?: AbortSignal): Promise<string> {
     const url = new URL("/transcribe", config.localSttUrl);
     url.searchParams.set("language", config.language);
     if (kind === "parakeet") {
@@ -60,9 +60,10 @@ export function createLocalSttClient(
         method: "POST",
         headers: { "content-type": "audio/wav" },
         body: new Uint8Array(input.audio.buffer as ArrayBuffer, input.audio.byteOffset, input.audio.byteLength),
+        signal,
       });
     } catch (error) {
-      throw new LocalSttUnavailable("not running", error, label);
+      throw new LocalSttUnavailable(signal?.aborted ? "timed out" : "not running", error, label);
     }
 
     if (response.status === 503) throw new LocalSttUnavailable("model still loading", undefined, label);
@@ -91,6 +92,21 @@ export function createLocalSttClient(
       // One retry only: a local failure is not a network blip, and every
       // attempt holds the chunk queue for the rest of the lecture.
       return withRetry(() => once(input), { attempts: 2, baseDelayMs: 500 });
+    },
+
+    /** One attempt, no retry, ended by signal: the glossary re-decode of a
+     *  chunk the stream already has words for, so waiting is never worth
+     *  more than keeping those words. */
+    async redecode(input: TranscribeInput, signal?: AbortSignal): Promise<string> {
+      try {
+        return await once(input, signal);
+      } catch (error) {
+        // An abort while reading the body lands here rather than in once()'s catch.
+        if (signal?.aborted && !(error instanceof LocalSttUnavailable)) {
+          throw new LocalSttUnavailable("timed out", error, label);
+        }
+        throw error;
+      }
     },
 
     /** True once the sidecar has loaded its model. */

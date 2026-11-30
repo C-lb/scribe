@@ -21,6 +21,11 @@ const GROQ_USD_PER_AUDIO_HOUR = 0.04;
  *  before it is transcribed by the fallback instead. */
 const STREAM_WAIT_MS = 5000;
 
+/** How long a glossary re-decode may take before the stream's text is kept.
+ *  The chunk queue is serial, so a hung sidecar request would otherwise hold
+ *  every later line of the lecture. */
+const REDECODE_DEADLINE_MS = 5000;
+
 type TranscribeInput = { audio: Buffer; prompt?: string; vocabulary?: string[] };
 
 export interface SessionDeps {
@@ -34,8 +39,9 @@ export interface SessionDeps {
   /** Decodes a chunk once more on the local Parakeet sidecar, with the
    *  glossary as vocabulary, since the streaming API ignores vocabulary.
    *  Local only, never Groq: a failure keeps the stream's text. index.ts
-   *  wires it to the engine's Parakeet client. */
-  redecode?(input: TranscribeInput): Promise<string>;
+   *  wires it to the engine's Parakeet client. The signal aborts at the
+   *  session's deadline. */
+  redecode?(input: TranscribeInput, signal?: AbortSignal): Promise<string>;
   /** A ready-made StreamLines, taking precedence over streaming(). Tests use
    *  it; the shared deps object in index.ts must never carry one, since every
    *  session would then share the same stream. */
@@ -352,12 +358,28 @@ export class Session {
    * A silent span is re-decoded too: Parakeet does not invent speech on
    * silence the way Whisper does, filterChunkText() still runs on the result,
    * and the stream may have dropped a quiet word the full decode keeps. Any
-   * failure keeps the stream's text; this path never reaches Groq.
+   * failure, a timeout included, keeps the stream's text, and so does a
+   * re-decode the silence filter would empty while the stream's text survives
+   * it: the re-decode may add words but never erases the stream's. This path
+   * never reaches Groq.
    */
   private async redecode(audio: Buffer, streamed: string): Promise<string> {
-    if (!this.deps.redecode || this.terms.length === 0) return streamed;
+    const redecode = this.deps.redecode;
+    if (!redecode || this.terms.length === 0) return streamed;
+    // A plain timer rather than AbortSignal.timeout(), so fake timers drive it.
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error(`re-decode took longer than ${REDECODE_DEADLINE_MS} ms`);
+        controller.abort(error);
+        reject(error);
+      }, REDECODE_DEADLINE_MS);
+    });
     try {
-      return await this.deps.redecode({ audio, vocabulary: this.terms });
+      const text = await Promise.race([redecode({ audio, vocabulary: this.terms }, controller.signal), deadline]);
+      if (!filterChunkText(text) && filterChunkText(streamed)) return streamed;
+      return text;
     } catch (error) {
       if (!this.redecodeFailureLogged) {
         this.redecodeFailureLogged = true;
@@ -366,6 +388,8 @@ export class Session {
         );
       }
       return streamed;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

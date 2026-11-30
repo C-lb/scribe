@@ -123,7 +123,9 @@ from the current sample position so times stay on the recording's clock.
 **Capitals and punctuation can change at a restart.** How each native stream begins
 decides whether Parakeet writes cased, punctuated text or plain lowercase, and it keeps
 that style for the life of the stream. As a result, each reconnect and each 20-minute
-restart can switch the transcript between a cased stretch and a lowercase one.
+restart can switch the transcript between a cased stretch and a lowercase one. With a
+glossary, the lines come from separate whole-piece decodes instead (see below), and each
+of those picks its own style, so casing can change from one piece to the next.
 
 **Stream lines are decoded again with the glossary.** The vendored transcribe.cpp
 ignores vocabulary on its streaming API, so the stream itself is never biased toward the
@@ -134,11 +136,15 @@ therefore sent once more to the sidecar's `/transcribe` with the terms as vocabu
 and that text becomes the line instead of the stream's. A silent span is decoded again
 too, because Parakeet does not invent speech on silence the way Whisper does, the
 silence filter still runs on the result, and the whole-clip decode can pick up a quiet
-word the stream dropped. The cost is one extra local decode per piece, about 0.3 to
-0.8 s for a 15 second piece on its own and up to about 2 s while the stream is busy.
-If the decode fails (the sidecar is loading, gone, or returns an error), the stream's
-text stays as the line, the piece is not marked failed, and Groq is never asked. The
-server logs only the first such failure in each session. A session without glossary terms
+word the stream dropped. The cost is one extra local decode per piece. It took 0.3 to
+0.8 s for a 15 second piece with the sidecar otherwise idle, and an estimated 2 s or so
+while the stream is busy, a figure that has not been measured with a live stream
+running. The re-decode gets one attempt and five seconds. If it fails or runs out of
+time (the sidecar is loading, gone, hung, or returns an error), the stream's text stays
+as the line, the piece is not marked failed, and Groq is never asked. The server logs
+only the first such failure in each session. The stream's text also stays when the
+re-decode comes back empty, or as a phrase the silence filter removes, while the stream
+had real words, so the re-decode can add words but never erase the stream's. A session without glossary terms
 skips this step and uses the stream's text as before. The live text on the page still
 comes from the stream. Every line, streamed or not, then goes through the same term
 correction, which swaps a word for a course term when the two are within a small edit

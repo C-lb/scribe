@@ -548,6 +548,69 @@ describe("Session with a Parakeet stream", () => {
       expect((await transcriptLines(session.dir)).map((l) => [l.index, l.text])).toEqual([[2, "a word"]]);
     });
 
+    it("re-decode returns empty where the stream had words -> stream text kept", async () => {
+      const stream = quickStream();
+      const redecode = vi.fn().mockResolvedValue("");
+      const session = await glossarySession({ stream, redecode });
+      commit(stream, 1, "the payback score");
+
+      await session.ingestChunk(chunk(1));
+
+      const lines = await transcriptLines(session.dir);
+      expect(lines.map((l) => [l.text, l.failed])).toEqual([["the payback score", false]]);
+    });
+
+    it("re-decode returns an artefact phrase where the stream had words -> stream text kept", async () => {
+      const stream = quickStream();
+      const redecode = vi.fn().mockResolvedValue("Thank you.");
+      const session = await glossarySession({ stream, redecode });
+      commit(stream, 1, "the payback score");
+
+      await session.ingestChunk(chunk(1));
+
+      expect((await transcriptLines(session.dir)).map((l) => l.text)).toEqual(["the payback score"]);
+      const state = JSON.parse(await readFile(path.join(session.dir, "session.json"), "utf8"));
+      expect(state.silenceArtefacts).toBe(0);
+    });
+
+    it("a re-decode that never answers times out after 5 s -> stream text kept, signal aborted", async () => {
+      // Stream words committed before fake timers, so take() resolves at once.
+      const stream = new StreamLines();
+      const signals: AbortSignal[] = [];
+      let called!: () => void;
+      const reached = new Promise<void>((r) => (called = r));
+      const redecode = vi.fn((_input: unknown, signal?: AbortSignal) => {
+        if (signal) signals.push(signal);
+        called();
+        return new Promise<string>(() => {});
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const session = await glossarySession({ stream, redecode });
+      commit(stream, 1, "the payback score");
+      vi.useFakeTimers();
+      try {
+        let done = false;
+        const ingest = session.ingestChunk(chunk(1)).then(() => (done = true));
+        // The chunk's file writes are real I/O; the deadline is armed before
+        // the dep is called, so wait for the call, then move the fake clock.
+        await reached;
+        await vi.advanceTimersByTimeAsync(4900);
+        expect(done).toBe(false);
+        await vi.advanceTimersByTimeAsync(200);
+        vi.useRealTimers();
+        await ingest;
+        expect(signals).toHaveLength(1);
+        expect(signals[0].aborted).toBe(true);
+        expect((await transcriptLines(session.dir)).map((l) => [l.text, l.failed])).toEqual([
+          ["the payback score", false],
+        ]);
+        expect(warn.mock.calls.filter((c) => String(c[0]).includes("re-decode")).length).toBe(1);
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
     it("no glossary: stream text used, local not called", async () => {
       const stream = quickStream();
       const redecode = vi.fn().mockResolvedValue("never");

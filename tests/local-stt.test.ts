@@ -106,6 +106,32 @@ describe("createLocalSttClient", () => {
     expect(url.searchParams.has("prompt")).toBe(false);
   });
 
+  it("redecode: no retry on a 500, and sends vocabulary", async () => {
+    let calls = 0;
+    let seenUrl = "";
+    const base = fakeSidecar((req, _body, res) => {
+      calls += 1;
+      seenUrl = req.url ?? "";
+      res.statusCode = 500;
+      res.end("boom");
+    });
+    const client = createLocalSttClient({ localSttUrl: base, language: "en" }, "parakeet");
+    await expect(client.redecode({ audio: wav, vocabulary: ["Paydex"] })).rejects.toBeInstanceOf(Error);
+    expect(calls).toBe(1);
+    expect(new URL(seenUrl, base).searchParams.get("vocabulary")).toBe("Paydex");
+  });
+
+  it("redecode: an aborted signal ends a request the sidecar never answers", async () => {
+    // Never responds: without the signal this fetch would sit for minutes.
+    const base = fakeSidecar(() => {});
+    const client = createLocalSttClient({ localSttUrl: base, language: "en" }, "parakeet");
+    const controller = new AbortController();
+    const pending = client.redecode({ audio: wav, vocabulary: ["Paydex"] }, controller.signal);
+    setTimeout(() => controller.abort(new Error("re-decode deadline")), 50);
+    await expect(pending).rejects.toBeInstanceOf(LocalSttUnavailable);
+    server?.closeAllConnections();
+  });
+
   it("whisper: sends the prompt and no vocabulary", async () => {
     let seenUrl = "";
     const base = fakeSidecar((req, _body, res) => {
