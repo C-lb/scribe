@@ -6,6 +6,8 @@ import {
   createLocalSttSidecar,
   LocalSttUnavailable,
   SIDECAR_SCRIPT,
+  PARAKEET_SCRIPT,
+  TRANSCRIBE_LIBRARY_PATH,
 } from "../src/server/local-stt.js";
 
 /** Same house pattern as the route tests: a real server on an ephemeral port,
@@ -90,6 +92,34 @@ describe("createLocalSttClient", () => {
     expect(calls).toBe(2);
   });
 
+  it("parakeet: sends glossary terms as vocabulary and no prompt", async () => {
+    let seenUrl = "";
+    const base = fakeSidecar((req, _body, res) => {
+      seenUrl = req.url ?? "";
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ text: "hi" }));
+    });
+    const client = createLocalSttClient({ localSttUrl: base, language: "en" }, "parakeet");
+    await client.transcribe({ audio: wav, prompt: "Raft. tail", vocabulary: ["Raft", "Paxos"] });
+    const url = new URL(seenUrl, base);
+    expect(url.searchParams.get("vocabulary")).toBe("Raft,Paxos");
+    expect(url.searchParams.has("prompt")).toBe(false);
+  });
+
+  it("whisper: sends the prompt and no vocabulary", async () => {
+    let seenUrl = "";
+    const base = fakeSidecar((req, _body, res) => {
+      seenUrl = req.url ?? "";
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ text: "hi" }));
+    });
+    const client = createLocalSttClient({ localSttUrl: base, language: "en" });
+    await client.transcribe({ audio: wav, prompt: "Raft.", vocabulary: ["Raft"] });
+    const url = new URL(seenUrl, base);
+    expect(url.searchParams.get("prompt")).toBe("Raft.");
+    expect(url.searchParams.has("vocabulary")).toBe(false);
+  });
+
   it("reports ready only when /health says so", async () => {
     const base = fakeSidecar((_req, _body, res) => {
       res.setHeader("content-type", "application/json");
@@ -98,6 +128,16 @@ describe("createLocalSttClient", () => {
     expect(await createLocalSttClient({ localSttUrl: base, language: "en" }).ready()).toBe(true);
   });
 });
+
+const sidecarConfig = {
+  localSttPort: 4748,
+  whisperModel: "mlx-community/whisper-large-v3-turbo",
+  parakeetModel: {
+    repo: "handy-computer/parakeet-unified-en-0.6b-gguf",
+    file: "parakeet-unified-en-0.6b-Q8_0.gguf",
+    revision: "7e948f21b7bdbac698d3318db9d350f1096f3b6c",
+  },
+};
 
 describe("createLocalSttSidecar", () => {
   function fakeChild() {
@@ -110,11 +150,12 @@ describe("createLocalSttSidecar", () => {
     return child;
   }
 
-  it("spawns uv with the pinned package, the script, port and model", () => {
+  it("sidecar: whisper spawn is unchanged", () => {
     const child = fakeChild();
     const spawn = vi.fn(() => child);
     const sidecar = createLocalSttSidecar(
-      { localSttPort: 4748, localSttModel: "mlx-community/whisper-tiny" },
+      "whisper",
+      { ...sidecarConfig, localSttPort: 4748, whisperModel: "mlx-community/whisper-tiny" },
       { spawn: spawn as never, log: () => {} },
     );
     sidecar.start();
@@ -132,11 +173,75 @@ describe("createLocalSttSidecar", () => {
     expect(sidecar.running()).toBe(false);
   });
 
+  it("sidecar: missing library logs the build command and never spawns", () => {
+    const spawn = vi.fn();
+    const log = vi.fn();
+    const sidecar = createLocalSttSidecar("parakeet", sidecarConfig, {
+      spawn: spawn as never,
+      log,
+      exists: () => false,
+    });
+    sidecar.start();
+    expect(spawn).not.toHaveBeenCalled();
+    expect(sidecar.running()).toBe(false);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0][0]).toMatch(/stt\/build_transcribe\.sh/);
+  });
+
+  it("sidecar: parakeet spawn passes TRANSCRIBE_LIBRARY and the pinned bindings", () => {
+    const child = fakeChild();
+    const spawn = vi.fn(() => child);
+    const seen: string[] = [];
+    const sidecar = createLocalSttSidecar("parakeet", sidecarConfig, {
+      spawn: spawn as never,
+      log: () => {},
+      exists: (p) => (seen.push(p), true),
+    });
+    sidecar.start();
+    expect(seen).toContain(TRANSCRIBE_LIBRARY_PATH);
+    expect(TRANSCRIBE_LIBRARY_PATH).toMatch(/stt\/vendor\/transcribe\.cpp\/build\/src\/libtranscribe\.dylib$/);
+    const [cmd, args, opts] = spawn.mock.calls[0] as unknown as [
+      string, string[], { env: Record<string, string> },
+    ];
+    expect(cmd).toBe("uv");
+    expect(args).toEqual([
+      "run", "--quiet",
+      "--with", "transcribe-cpp==0.5.2", "--with", "websockets", "--with", "numpy",
+      PARAKEET_SCRIPT,
+      "--port", "4748",
+      "--model-repo", "handy-computer/parakeet-unified-en-0.6b-gguf",
+      "--model-file", "parakeet-unified-en-0.6b-Q8_0.gguf",
+      "--revision", "7e948f21b7bdbac698d3318db9d350f1096f3b6c",
+      "--parent-pid", String(process.pid),
+    ]);
+    expect(opts.env.TRANSCRIBE_LIBRARY).toBe(TRANSCRIBE_LIBRARY_PATH);
+  });
+
+  it("sidecar: stop() resolves only after the child has exited", async () => {
+    const child = fakeChild();
+    const sidecar = createLocalSttSidecar("whisper", sidecarConfig, {
+      spawn: (() => child) as never,
+      log: () => {},
+    });
+    sidecar.start();
+    let done = false;
+    const stopped = sidecar.stop().then(() => (done = true));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(child.kill).toHaveBeenCalled();
+    expect(done).toBe(false);
+    child.emit("exit", null, "SIGTERM");
+    await stopped;
+    expect(done).toBe(true);
+    // Not running, so stop() has nothing to wait for.
+    await sidecar.stop();
+  });
+
   it("forwards sidecar stderr lines with a readable prefix", () => {
     const child = fakeChild();
     const log = vi.fn();
     createLocalSttSidecar(
-      { localSttPort: 1, localSttModel: "m" },
+      "whisper",
+      { ...sidecarConfig, localSttPort: 1, whisperModel: "m" },
       { spawn: (() => child) as never, log },
     ).start();
     child.stderr.emit("data", "[scribe-stt] ready in 3.2s\n\n");
@@ -147,7 +252,8 @@ describe("createLocalSttSidecar", () => {
     const child = fakeChild();
     const log = vi.fn();
     const sidecar = createLocalSttSidecar(
-      { localSttPort: 1, localSttModel: "m" },
+      "whisper",
+      { ...sidecarConfig, localSttPort: 1, whisperModel: "m" },
       { spawn: (() => child) as never, log },
     );
     sidecar.start();

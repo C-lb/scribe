@@ -5,6 +5,8 @@ import path from "node:path";
 import { createApp } from "../src/server/index.js";
 import { Session } from "../src/server/session.js";
 import { loadConfig } from "../src/server/config.js";
+import { createEngine } from "../src/server/engine.js";
+import { readFile } from "node:fs/promises";
 
 async function app() {
   const dir = await mkdtemp(path.join(tmpdir(), "scribe-http-"));
@@ -215,6 +217,8 @@ describe("HTTP API", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     expect(deps.transcribe.mock.calls[0][0].prompt).toBe("Raft.");
+    // Parakeet takes no prompt; the same terms reach it as its vocabulary.
+    expect(deps.transcribe.mock.calls[0][0].vocabulary).toEqual(["Raft"]);
 
     const library = await (await fetch(`${base}/api/library`)).json();
     expect(library.categories[0].sessions.map((s: { id: string }) => s.id)).toContain(created.id);
@@ -417,6 +421,97 @@ describe("same-origin gate on state-changing routes", () => {
       headers: { Origin: "http://evil.example", "Sec-Fetch-Site": "cross-site" },
     });
     expect(res.status).toBe(200);
+    server.close();
+  });
+});
+
+describe("engine routes", () => {
+  async function appWithEngine() {
+    const dir = await mkdtemp(path.join(tmpdir(), "scribe-engine-"));
+    const config = loadConfig({
+      GROQ_API_KEY: "gsk_test",
+      ANTHROPIC_API_KEY: "sk-ant-test",
+      SCRIBE_SESSIONS_DIR: dir,
+    } as NodeJS.ProcessEnv);
+    const sessions = new Map<string, Session>();
+    const sidecar = () => ({ start: () => {}, stop: async () => {}, running: () => false });
+    const files: Record<string, string> = {};
+    const engine = createEngine({
+      config,
+      sessionsLive: () => [...sessions.values()].some((s) => s.isRecording),
+      sidecarFor: sidecar,
+      exists: () => true,
+      readFile: (p) => files[p] ?? null,
+      writeFile: async (p, data) => {
+        files[p] = data;
+      },
+      log: () => {},
+    });
+    const deps = {
+      transcribe: vi.fn().mockResolvedValue("hello world"),
+      running: vi.fn().mockResolvedValue({
+        topics: [], keyPoints: [], definitions: [], flagged: [], openQuestions: [],
+      }),
+      final: vi.fn().mockResolvedValue("# Notes"),
+      engine: () => engine.current(),
+    };
+    const server = createApp(config, deps, [], { engine, sessions }).listen(0);
+    const port = (server.address() as { port: number }).port;
+    return { base: `http://127.0.0.1:${port}`, server, dir };
+  }
+
+  const put = (base: string, engine: unknown) =>
+    fetch(`${base}/api/engine`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ engine }),
+    });
+
+  it("GET /api/engine reports the current engine, the options and the lock", async () => {
+    const { base, server } = await appWithEngine();
+    const body = await (await fetch(`${base}/api/engine`)).json();
+    expect(body.current).toBe("parakeet");
+    expect(body.locked).toBe(false);
+    expect(body.options.map((o: { id: string }) => o.id)).toEqual(["parakeet", "whisper", "groq"]);
+    server.close();
+  });
+
+  it("PUT /api/engine switches, and 400s an unknown engine", async () => {
+    const { base, server } = await appWithEngine();
+    const res = await put(base, "whisper");
+    expect(res.status).toBe(200);
+    expect((await res.json()).current).toBe("whisper");
+    expect((await put(base, "voicebox")).status).toBe(400);
+    expect((await put(base, undefined)).status).toBe(400);
+    server.close();
+  });
+
+  it("server: PUT /api/engine returns 409 while recording", async () => {
+    const { base, server } = await appWithEngine();
+    await fetch(`${base}/api/sessions`, { method: "POST" });
+    expect((await (await fetch(`${base}/api/engine`)).json()).locked).toBe(true);
+    const res = await put(base, "whisper");
+    expect(res.status).toBe(409);
+    expect((await (await fetch(`${base}/api/engine`)).json()).current).toBe("parakeet");
+    server.close();
+  });
+
+  it("server: session.json records the engine", async () => {
+    const { base, server, dir } = await appWithEngine();
+    const { id } = await (await fetch(`${base}/api/sessions`, { method: "POST" })).json();
+    await fetch(`${base}/api/sessions/${id}/chunk`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "audio/wav",
+        "X-Chunk-Index": "1",
+        "X-Chunk-Start-Ms": "0",
+        "X-Chunk-End-Ms": "20000",
+      },
+      body: Buffer.from("fake wav"),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const state = JSON.parse(await readFile(path.join(dir, id, "session.json"), "utf8"));
+    expect(state.engine).toBe("parakeet");
     server.close();
   });
 });

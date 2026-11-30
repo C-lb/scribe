@@ -1,6 +1,7 @@
 import type { Config } from "./config.js";
 import type { TranscribeInput } from "./groq.js";
-import { LocalSttUnavailable } from "./local-stt.js";
+import { LocalSttUnavailable, localLabel } from "./local-stt.js";
+import type { Engine } from "./engine.js";
 
 export interface Transcriber {
   transcribe(input: TranscribeInput): Promise<string>;
@@ -9,7 +10,11 @@ export interface Transcriber {
 export interface SttDeps {
   /** null when SCRIBE_STT=local and no Groq key was given. */
   groq: Transcriber | null;
+  /** Whichever local sidecar is current; engine.ts swaps what is behind it. */
   local: Transcriber;
+  /** The engine picker's choice, read per chunk. Absent, it follows
+   *  SCRIBE_STT alone with Whisper as the local engine, as before. */
+  current?: () => Engine;
   log?: (message: string) => void;
 }
 
@@ -17,9 +22,11 @@ export interface SttDeps {
 export type SttResolved = "groq" | "local";
 
 /**
- * Picks an engine per chunk according to SCRIBE_STT.
+ * Routes each chunk. The picked engine comes first: "groq" goes straight to
+ * Groq. "whisper" and "parakeet" go to the local sidecar, and SCRIBE_STT
+ * then says what happens when it can't take the chunk.
  *
- * "auto" tries local Whisper first every time. Only "unavailable" (sidecar
+ * "auto" tries the local sidecar first every time. Only "unavailable" (sidecar
  * not running, or still loading its model) sends the chunk to Groq: the check
  * costs microseconds, and doing it per chunk means the first minute of a
  * lecture goes to the cloud while the model loads and the rest comes home
@@ -29,21 +36,32 @@ export type SttResolved = "groq" | "local";
  */
 export function createTranscriber(config: Pick<Config, "sttEngine">, deps: SttDeps) {
   const log = deps.log ?? ((m: string) => console.info(`[scribe] ${m}`));
+  const current = deps.current ?? ((): Engine => (config.sttEngine === "groq" ? "groq" : "whisper"));
   let last: SttResolved | null = null;
+  let lastLocal: Engine | null = null;
   let announcedFallback = false;
 
-  function requireGroq(): Transcriber {
+  function requireGroq(label: string): Transcriber {
     if (!deps.groq) {
-      throw new Error("local Whisper is unavailable and no GROQ_API_KEY is set to fall back to");
+      throw new Error(`${label} is unavailable and no GROQ_API_KEY is set to fall back to`);
     }
     return deps.groq;
   }
 
   async function transcribe(input: TranscribeInput): Promise<string> {
+    const engine = current();
+    if (engine === "groq") {
+      if (!deps.groq) throw new Error("Groq is the chosen engine but no GROQ_API_KEY is set");
+      last = "groq";
+      return deps.groq.transcribe(input);
+    }
+    const label = localLabel(engine);
     switch (config.sttEngine) {
       case "groq": {
+        // engine.ts pins the choice to groq under SCRIBE_STT=groq, so this
+        // only runs without a picker.
         last = "groq";
-        return requireGroq().transcribe(input);
+        return requireGroq(label).transcribe(input);
       }
       case "local": {
         last = "local";
@@ -52,13 +70,14 @@ export function createTranscriber(config: Pick<Config, "sttEngine">, deps: SttDe
       case "auto": {
         try {
           const text = await deps.local.transcribe(input);
-          if (last !== "local") log("transcribing locally");
+          if (last !== "local" || lastLocal !== engine) log(`transcribing with ${label}`);
           last = "local";
+          lastLocal = engine;
           announcedFallback = false;
           return text;
         } catch (error) {
           if (!(error instanceof LocalSttUnavailable)) throw error;
-          const groq = requireGroq();
+          const groq = requireGroq(label);
           if (!announcedFallback) {
             log(`${error.message}; transcribing through Groq`);
             announcedFallback = true;

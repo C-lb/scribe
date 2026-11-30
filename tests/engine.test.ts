@@ -1,0 +1,157 @@
+import { describe, it, expect, vi } from "vitest";
+import path from "node:path";
+import { createEngine, EngineLocked, engineFilePath } from "../src/server/engine.js";
+import { loadConfig } from "../src/server/config.js";
+
+function config(env: Record<string, string> = {}) {
+  return loadConfig({
+    GROQ_API_KEY: "gsk_test",
+    ANTHROPIC_API_KEY: "sk-ant-test",
+    SCRIBE_SESSIONS_DIR: "/tmp/scribe-engine-test/sessions",
+    ...env,
+  } as NodeJS.ProcessEnv);
+}
+
+/** In-memory disk plus fake sidecars that record start/stop order. */
+function harness(opts: { libraryBuilt?: boolean; files?: Record<string, string> } = {}) {
+  const files: Record<string, string> = { ...(opts.files ?? {}) };
+  const order: string[] = [];
+  const sidecars = new Map<string, { start: () => void; stop: () => Promise<void>; running: () => boolean }>();
+  const sidecarFor = vi.fn((kind: "whisper" | "parakeet") => {
+    let existing = sidecars.get(kind);
+    if (existing) return existing;
+    let up = false;
+    existing = {
+      start: () => {
+        order.push(`start ${kind}`);
+        up = true;
+      },
+      stop: async () => {
+        order.push(`stop ${kind}`);
+        // Exit lands a tick later, as a real child's would.
+        await new Promise((r) => setTimeout(r, 5));
+        up = false;
+        order.push(`exited ${kind}`);
+      },
+      running: () => up,
+    };
+    sidecars.set(kind, existing);
+    return existing;
+  });
+  return {
+    files,
+    order,
+    sidecarFor,
+    deps: {
+      sidecarFor,
+      exists: () => opts.libraryBuilt ?? true,
+      readFile: (p: string) => (p in files ? files[p] : null),
+      writeFile: async (p: string, data: string) => {
+        files[p] = data;
+      },
+      log: () => {},
+    },
+  };
+}
+
+describe("createEngine", () => {
+  it("engine.json sits beside the sessions folder", () => {
+    expect(engineFilePath(config())).toBe(path.join("/tmp/scribe-engine-test", "engine.json"));
+  });
+
+  it("engine: defaults to parakeet when the library exists, whisper otherwise", () => {
+    const built = createEngine({ config: config(), sessionsLive: () => false, ...harness().deps });
+    expect(built.current()).toBe("parakeet");
+    const missing = createEngine({
+      config: config(),
+      sessionsLive: () => false,
+      ...harness({ libraryBuilt: false }).deps,
+    });
+    expect(missing.current()).toBe("whisper");
+    const parakeet = missing.options().find((o) => o.id === "parakeet")!;
+    expect(parakeet.available).toBe(false);
+    expect(parakeet.reason).toMatch(/build_transcribe\.sh/);
+  });
+
+  it("engine: saved choice survives a restart", async () => {
+    const h = harness();
+    const first = createEngine({ config: config(), sessionsLive: () => false, ...h.deps });
+    await first.set("whisper");
+    expect(JSON.parse(h.files[engineFilePath(config())])).toEqual({ engine: "whisper" });
+
+    const second = createEngine({
+      config: config(),
+      sessionsLive: () => false,
+      ...harness({ files: h.files }).deps,
+    });
+    expect(second.current()).toBe("whisper");
+  });
+
+  it("engine: SCRIBE_STT=groq forces groq and marks the others unavailable", () => {
+    const h = harness({ files: { [engineFilePath(config())]: JSON.stringify({ engine: "parakeet" }) } });
+    const engine = createEngine({ config: config({ SCRIBE_STT: "groq" }), sessionsLive: () => false, ...h.deps });
+    expect(engine.current()).toBe("groq");
+    const byId = Object.fromEntries(engine.options().map((o) => [o.id, o]));
+    expect(byId.groq.available).toBe(true);
+    expect(byId.parakeet.available).toBe(false);
+    expect(byId.whisper.available).toBe(false);
+    expect(byId.whisper.reason).toMatch(/SCRIBE_STT=groq/);
+  });
+
+  it("engine: groq is unavailable without a key", async () => {
+    const engine = createEngine({
+      config: loadConfig({
+        ANTHROPIC_API_KEY: "sk-ant-test",
+        SCRIBE_STT: "local",
+        SCRIBE_SESSIONS_DIR: "/tmp/scribe-engine-test/sessions",
+      } as NodeJS.ProcessEnv),
+      sessionsLive: () => false,
+      ...harness().deps,
+    });
+    const groq = engine.options().find((o) => o.id === "groq")!;
+    expect(groq.available).toBe(false);
+    expect(groq.reason).toMatch(/GROQ_API_KEY/);
+    await expect(engine.set("groq")).rejects.toThrow(/GROQ_API_KEY/);
+  });
+
+  it("engine: set stops the old sidecar before starting the new one", async () => {
+    const h = harness();
+    const engine = createEngine({ config: config(), sessionsLive: () => false, ...h.deps });
+    engine.start();
+    await engine.set("whisper");
+    expect(h.order).toEqual(["start parakeet", "stop parakeet", "exited parakeet", "start whisper"]);
+
+    await engine.set("groq");
+    expect(h.order.slice(4)).toEqual(["stop whisper", "exited whisper"]);
+    expect(engine.current()).toBe("groq");
+    expect(engine.streaming()).toBe(false);
+
+    await engine.set("parakeet");
+    expect(h.order.at(-1)).toBe("start parakeet");
+    expect(engine.streaming()).toBe(true);
+  });
+
+  it("engine: streaming() is off when SCRIBE_STREAM=false", () => {
+    const engine = createEngine({
+      config: config({ SCRIBE_STREAM: "false" }),
+      sessionsLive: () => false,
+      ...harness().deps,
+    });
+    expect(engine.current()).toBe("parakeet");
+    expect(engine.streaming()).toBe(false);
+  });
+
+  it("engine: set while a session is live throws EngineLocked", async () => {
+    const h = harness();
+    const engine = createEngine({ config: config(), sessionsLive: () => true, ...h.deps });
+    engine.start();
+    await expect(engine.set("whisper")).rejects.toBeInstanceOf(EngineLocked);
+    expect(engine.current()).toBe("parakeet");
+    expect(h.order).toEqual(["start parakeet"]);
+  });
+
+  it("engine: rejects an unknown engine", async () => {
+    const engine = createEngine({ config: config(), sessionsLive: () => false, ...harness().deps });
+    await expect(engine.set("voicebox" as never)).rejects.toThrow(/unknown engine/);
+  });
+});

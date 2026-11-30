@@ -63,4 +63,18 @@ describe("createTranscriber", () => {
     expect(await t.transcribe({ audio })).toBe("from groq");
     expect(d.local.transcribe).not.toHaveBeenCalled();
   });
+
+  it("engine groq: goes to Groq without trying local, whatever SCRIBE_STT says", async () => {
+    const d = fakes({ localUp: true });
+    const t = createTranscriber({ sttEngine: "auto" }, { ...d, current: () => "groq" });
+    expect(await t.transcribe({ audio })).toBe("from groq");
+    expect(d.local.transcribe).not.toHaveBeenCalled();
+  });
+
+  it("engine parakeet: names local Parakeet in its log lines", async () => {
+    const d = fakes({ localUp: true });
+    const t = createTranscriber({ sttEngine: "auto" }, { ...d, current: () => "parakeet" });
+    await t.transcribe({ audio });
+    expect(d.log.mock.calls[0][0]).toMatch(/local Parakeet/);
+  });
 });

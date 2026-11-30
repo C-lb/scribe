@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Config } from "./config.js";
@@ -6,31 +7,52 @@ import type { TranscribeInput } from "./groq.js";
 import { RetryableError, withRetry } from "./retry.js";
 
 /**
- * Local Whisper. Two halves:
+ * The local sidecars, Whisper (`stt/whisper_server.py`) and Parakeet
+ * (`stt/parakeet_server.py`). Both listen on the same loopback port and only
+ * one runs at a time; engine.ts decides which. Two halves:
  *
- * - `createLocalSttClient` talks to `stt/whisper_server.py` over HTTP on
- *   127.0.0.1. Same `{ audio, prompt } -> text` shape as the Groq client, so
- *   session.ts cannot tell them apart, and unlike Voicebox's route the prompt
- *   survives: it becomes Whisper's initial_prompt.
- * - `createLocalSttSidecar` starts and stops that Python process. Scribe owns
- *   it, so there is no separate app to open before a lecture.
+ * - `createLocalSttClient` talks to either over HTTP on 127.0.0.1. Same
+ *   `{ audio, prompt } -> text` shape as the Groq client, so session.ts
+ *   cannot tell them apart. Whisper takes the prompt as its initial_prompt;
+ *   Parakeet has no prompt and takes the glossary terms as its vocabulary.
+ * - `createLocalSttSidecar` starts and stops one of those Python processes.
+ *   Scribe owns it, so there is no separate app to open before a lecture.
  */
+
+export type LocalKind = "whisper" | "parakeet";
+
+/** The name every log line and error uses for a local engine. */
+export function localLabel(kind: LocalKind): string {
+  return kind === "parakeet" ? "local Parakeet" : "local Whisper";
+}
 
 /** The sidecar is not answering, or is answering "still loading". Either way
  *  this chunk cannot go local right now; the chooser sends it to Groq. Any
  *  other error from a running sidecar propagates instead. */
 export class LocalSttUnavailable extends Error {
-  constructor(reason: string, cause?: unknown) {
-    super(`local Whisper is unavailable: ${reason}`, { cause });
+  constructor(reason: string, cause?: unknown, label = "local Whisper") {
+    super(`${label} is unavailable: ${reason}`, { cause });
     this.name = "LocalSttUnavailable";
   }
 }
 
-export function createLocalSttClient(config: Pick<Config, "localSttUrl" | "language">) {
+export function createLocalSttClient(
+  config: Pick<Config, "localSttUrl" | "language">,
+  kind: LocalKind = "whisper",
+) {
+  const label = localLabel(kind);
   async function once(input: TranscribeInput): Promise<string> {
     const url = new URL("/transcribe", config.localSttUrl);
     url.searchParams.set("language", config.language);
-    if (input.prompt) url.searchParams.set("prompt", input.prompt);
+    if (kind === "parakeet") {
+      // The sidecar splits on commas, so a term containing one would arrive
+      // as two. Course terms are short names; dropping the comma is the
+      // least surprising repair.
+      const terms = (input.vocabulary ?? []).map((t) => t.replace(/,/g, " ").trim()).filter(Boolean);
+      if (terms.length > 0) url.searchParams.set("vocabulary", terms.join(","));
+    } else if (input.prompt) {
+      url.searchParams.set("prompt", input.prompt);
+    }
 
     let response: Response;
     try {
@@ -40,12 +62,12 @@ export function createLocalSttClient(config: Pick<Config, "localSttUrl" | "langu
         body: new Uint8Array(input.audio.buffer as ArrayBuffer, input.audio.byteOffset, input.audio.byteLength),
       });
     } catch (error) {
-      throw new LocalSttUnavailable("not running", error);
+      throw new LocalSttUnavailable("not running", error, label);
     }
 
-    if (response.status === 503) throw new LocalSttUnavailable("model still loading");
-    if (response.status >= 500) throw new RetryableError(`local Whisper responded ${response.status}`);
-    if (!response.ok) throw new Error(`local Whisper rejected the request with ${response.status}`);
+    if (response.status === 503) throw new LocalSttUnavailable("model still loading", undefined, label);
+    if (response.status >= 500) throw new RetryableError(`${label} responded ${response.status}`);
+    if (!response.ok) throw new Error(`${label} rejected the request with ${response.status}`);
 
     const body = (await response.json()) as { text?: string };
     return (body.text ?? "").trim();
@@ -75,91 +97,148 @@ export function createLocalSttClient(config: Pick<Config, "localSttUrl" | "langu
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, "..", "..");
 /** src/server -> repo root -> stt/whisper_server.py */
-export const SIDECAR_SCRIPT = path.resolve(HERE, "..", "..", "stt", "whisper_server.py");
+export const SIDECAR_SCRIPT = path.join(REPO, "stt", "whisper_server.py");
+export const PARAKEET_SCRIPT = path.join(REPO, "stt", "parakeet_server.py");
+/** The Metal build of transcribe.cpp that stt/build_transcribe.sh produces.
+ *  The Python bindings load it through the TRANSCRIBE_LIBRARY env var. */
+export const TRANSCRIBE_LIBRARY_PATH = path.join(
+  REPO, "stt", "vendor", "transcribe.cpp", "build", "src", "libtranscribe.dylib",
+);
 
 /** Pinned so a fresh `uv run` on another day resolves the same package. */
 const MLX_WHISPER = "mlx-whisper==0.4.3";
+const TRANSCRIBE_CPP = "transcribe-cpp==0.5.2";
+
+/** How long stop() waits after SIGTERM before it sends SIGKILL. */
+const KILL_AFTER_MS = 5000;
 
 export interface SidecarDeps {
   spawn?: typeof spawn;
   log?: (message: string) => void;
+  /** Whether a file exists; injectable so tests need no built library. */
+  exists?: (p: string) => boolean;
+}
+
+export interface Sidecar {
+  start(): void;
+  /** Resolves once the child has exited, so the port is free for the next. */
+  stop(): Promise<void>;
+  running(): boolean;
+}
+
+type SidecarConfig = Pick<Config, "localSttPort" | "whisperModel" | "parakeetModel">;
+
+function commandFor(kind: LocalKind, config: SidecarConfig): string[] {
+  if (kind === "whisper") {
+    return [
+      "run", "--quiet", "--with", MLX_WHISPER, SIDECAR_SCRIPT,
+      "--port", String(config.localSttPort),
+      "--model", config.whisperModel,
+    ];
+  }
+  return [
+    "run", "--quiet",
+    "--with", TRANSCRIBE_CPP, "--with", "websockets", "--with", "numpy",
+    PARAKEET_SCRIPT,
+    "--port", String(config.localSttPort),
+    "--model-repo", config.parakeetModel.repo,
+    "--model-file", config.parakeetModel.file,
+    "--revision", config.parakeetModel.revision,
+    // uv sits between us and Python, so the sidecar's own getppid() would
+    // watch uv rather than Scribe.
+    "--parent-pid", String(process.pid),
+  ];
 }
 
 /**
- * Runs `uv run --with mlx-whisper stt/whisper_server.py` as a child of the
- * Scribe server and forwards its stderr to the console. uv resolves the
- * environment on first run (about a minute) and caches it after that; the
- * model itself is a separate first-run download that the sidecar reports.
+ * Runs one sidecar under `uv run` as a child of the Scribe server and
+ * forwards its stderr to the console. uv resolves the environment on first
+ * run (about a minute) and caches it after that; the model itself is a
+ * separate first-run download that the sidecar reports.
  *
  * Nothing here waits for readiness. The chooser treats "still loading" like
  * "not running", so early chunks go to Groq and later ones come home once the
  * sidecar says it is ready.
  */
 export function createLocalSttSidecar(
-  config: Pick<Config, "localSttPort" | "localSttModel">,
+  kind: LocalKind,
+  config: SidecarConfig,
   deps: SidecarDeps = {},
-) {
+): Sidecar {
   const log = deps.log ?? ((m: string) => console.info(`[scribe] ${m}`));
   const doSpawn = deps.spawn ?? spawn;
+  const exists = deps.exists ?? existsSync;
+  const label = localLabel(kind);
   let child: ChildProcess | null = null;
+  /** Resolves when the current child exits; stop() hands it out. */
+  let exited: Promise<void> = Promise.resolve();
   let stopping = false;
 
   function start(): void {
     if (child) return;
-    child = doSpawn(
-      "uv",
-      [
-        "run",
-        "--quiet",
-        "--with",
-        MLX_WHISPER,
-        SIDECAR_SCRIPT,
-        "--port",
-        String(config.localSttPort),
-        "--model",
-        config.localSttModel,
-      ],
-      {
-        stdio: ["ignore", "ignore", "pipe"],
-        // The Hugging Face download progress bar is a carriage-return
-        // animation; forwarded line by line it is noise. The sidecar logs
-        // "loading" and "ready" itself.
-        env: { ...process.env, HF_HUB_DISABLE_PROGRESS_BARS: "1" },
-      },
-    );
+    if (kind === "parakeet" && !exists(TRANSCRIBE_LIBRARY_PATH)) {
+      log(`${label} needs the transcribe.cpp library; build it with stt/build_transcribe.sh`);
+      return;
+    }
+    stopping = false;
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      // The Hugging Face download progress bar is a carriage-return
+      // animation; forwarded line by line it is noise. The sidecar logs
+      // "loading" and "ready" itself.
+      HF_HUB_DISABLE_PROGRESS_BARS: "1",
+    };
+    if (kind === "parakeet") env.TRANSCRIBE_LIBRARY = TRANSCRIBE_LIBRARY_PATH;
 
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => {
+    const current = doSpawn("uv", commandFor(kind, config), {
+      stdio: ["ignore", "ignore", "pipe"],
+      env,
+    });
+    child = current;
+    exited = new Promise((resolve) => {
+      current.once("exit", () => resolve());
+      // A spawn that never started (no uv) emits error and no exit.
+      current.once("error", () => resolve());
+    });
+
+    current.stderr?.setEncoding("utf8");
+    current.stderr?.on("data", (chunk: string) => {
       for (const line of chunk.split("\n")) {
-        if (line.trim()) log(line.replace(/^\[scribe-stt\] /, "local Whisper: "));
+        if (line.trim()) log(line.replace(/^\[scribe-stt\] /, `${label}: `));
       }
     });
 
-    child.on("error", (error: NodeJS.ErrnoException) => {
-      child = null;
+    current.on("error", (error: NodeJS.ErrnoException) => {
+      if (child === current) child = null;
       if (error.code === "ENOENT") {
-        log("local Whisper needs `uv` (https://docs.astral.sh/uv/); not found, so chunks go to Groq");
+        log(`${label} needs \`uv\` (https://docs.astral.sh/uv/); not found, so chunks go to Groq`);
       } else {
-        log(`local Whisper could not start: ${error.message}`);
+        log(`${label} could not start: ${error.message}`);
       }
     });
 
-    child.on("exit", (code, signal) => {
-      child = null;
-      if (!stopping) log(`local Whisper exited (${signal ?? code}); chunks go to Groq until Scribe restarts`);
+    current.on("exit", (code, signal) => {
+      if (child === current) child = null;
+      if (!stopping) log(`${label} exited (${signal ?? code}); chunks go to Groq until Scribe restarts`);
     });
   }
 
-  function stop(): void {
+  function stop(): Promise<void> {
     stopping = true;
-    child?.kill();
+    const current = child;
     child = null;
+    if (!current) return exited;
+    current.kill();
+    const killer = setTimeout(() => current.kill("SIGKILL"), KILL_AFTER_MS);
+    killer.unref?.();
+    return exited.finally(() => clearTimeout(killer));
   }
 
   // Belt and braces with the sidecar's own parent watchdog: whatever path
   // this process leaves by, the child gets a SIGTERM on the way out.
-  process.once("exit", stop);
+  process.once("exit", () => void stop());
 
   return { start, stop, running: () => child !== null };
 }

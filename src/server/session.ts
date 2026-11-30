@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import path from "node:path";
 import type { Config } from "./config.js";
+import type { Engine } from "./engine.js";
 import { Transcript } from "./transcript.js";
 import { writeTranscriptFile, readLines, type TranscriptFlag } from "./transcript-file.js";
 import { EventBroker } from "./events.js";
@@ -16,10 +17,12 @@ import { chunkFileName, CHUNK_FILE_PATTERN } from "../shared/filename.js";
 const GROQ_USD_PER_AUDIO_HOUR = 0.04;
 
 export interface SessionDeps {
-  transcribe(input: { audio: Buffer; prompt?: string }): Promise<string>;
+  transcribe(input: { audio: Buffer; prompt?: string; vocabulary?: string[] }): Promise<string>;
   running(transcript: string, previous: RunningSummary | null): Promise<RunningSummary>;
   final(transcript: string): Promise<string>;
   now?: () => number;
+  /** The engine picker's choice, read once when a session is created. */
+  engine?: () => Engine;
 }
 
 /** session.json's on-disk shape. Written on every persist() so a crash
@@ -34,6 +37,10 @@ export interface SessionStateV1 {
   lastSummarisedIndex: number;
   categoryId: string | null;
   terms: string[];
+  /** Which engine the recording started on. Absent in sessions recorded
+   *  before the engine picker existed; the picker is locked while a session
+   *  is live, so one value covers the whole recording. */
+  engine?: Engine | null;
 }
 
 export class Session {
@@ -50,6 +57,7 @@ export class Session {
   private recording = true;
   /** Filled in Task 4. Persisted on every write so a flag survives a restart. */
   private flags: TranscriptFlag[] = [];
+  private engine: Engine | null = null;
 
   get isRecording(): boolean {
     return this.recording;
@@ -88,7 +96,9 @@ export class Session {
     const dir = path.join(config.sessionsDir, id);
     await mkdir(dir, { recursive: true });
     if (config.keepAudio) await mkdir(path.join(dir, "audio"), { recursive: true });
-    return new Session(id, dir, config, deps, terms, categoryId);
+    const session = new Session(id, dir, config, deps, terms, categoryId);
+    session.engine = deps.engine?.() ?? null;
+    return session;
   }
 
   /**
@@ -123,6 +133,7 @@ export class Session {
     session.failedChunks = state.failedChunks;
     session.silenceArtefacts = state.silenceArtefacts;
     session.lastSummarisedIndex = state.lastSummarisedIndex;
+    session.engine = state.engine ?? null;
     // A restart must not immediately fire a summary of the whole lecture so
     // far -- the clock starts now, exactly as it does for a brand new session.
     session.lastSummaryAt = session.now();
@@ -202,7 +213,9 @@ export class Session {
       const prompt = [prefix, tail].filter(Boolean).join(" ") || undefined;
       let line;
       try {
-        const raw = await this.deps.transcribe({ audio: input.audio, prompt });
+        // Parakeet takes no prompt; it gets the same terms as vocabulary.
+        const vocabulary = this.terms.length > 0 ? this.terms : undefined;
+        const raw = await this.deps.transcribe({ audio: input.audio, prompt, vocabulary });
         // Corrected here rather than at read time, so a drifted term never
         // reaches the next chunk's bias prompt. That feedback loop is what
         // turned one bad "RAF" into every later chunk saying "RAF".
@@ -322,6 +335,7 @@ export class Session {
       lastSummarisedIndex: this.lastSummarisedIndex,
       categoryId: this.categoryId,
       terms: this.terms,
+      engine: this.engine,
     };
     const target = path.join(this.dir, "session.json");
     const tmp = `${target}.tmp`;

@@ -4,9 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, type Config } from "./config.js";
 import { Session, restoreLiveSessions, type SessionDeps } from "./session.js";
-import { createGroqClient } from "./groq.js";
-import { createLocalSttClient, createLocalSttSidecar } from "./local-stt.js";
-import { createTranscriber } from "./stt.js";
+import { createEngine, engineLabel, EngineLocked, EngineUnavailable, type EngineManager } from "./engine.js";
 import { createSummariser } from "./claude.js";
 import { createLibraryRouter } from "./library-routes.js";
 import { createAudioRouter } from "./audio-routes.js";
@@ -25,10 +23,20 @@ const webRoot = path.resolve(here, "..", "web");
 // sides can never drift.
 const sharedRoot = path.resolve(here, "..", "shared");
 
+export interface AppOptions {
+  /** The engine picker. Without one, /api/engine is not served. */
+  engine?: EngineManager;
+  /** The live session map, passed in when something outside the routes (the
+   *  engine's lock) needs to see the same sessions. Restored sessions are
+   *  added to it. */
+  sessions?: Map<string, Session>;
+}
+
 export function createApp(
   config: Config,
   deps: SessionDeps,
   restoredSessions: Session[] = [],
+  options: AppOptions = {},
 ): express.Express {
   const app = express();
   // Ahead of every route, including the two routers mounted below, so a state
@@ -38,7 +46,8 @@ export function createApp(
   // Seeded with whatever restoreLiveSessions() found at boot, before the
   // first request is ever served, so a chunk the browser sends right after a
   // restart finds its session here instead of a 404.
-  const sessions = new Map<string, Session>(restoredSessions.map((s) => [s.id, s]));
+  const sessions = options.sessions ?? new Map<string, Session>();
+  for (const s of restoredSessions) sessions.set(s.id, s);
 
   app.post("/api/sessions", express.json(), async (req, res) => {
     try {
@@ -199,6 +208,31 @@ export function createApp(
   // closed) cannot make a genuinely live session look editable.
   const isRecording = (id: string) => sessions.get(id)?.isRecording === true;
 
+  const engine = options.engine;
+  if (engine) {
+    const engineState = () => ({
+      current: engine.current(),
+      options: engine.options(),
+      locked: liveSessionId() !== null,
+    });
+
+    app.get("/api/engine", (_req, res) => {
+      res.json(engineState());
+    });
+
+    app.put("/api/engine", express.json(), async (req, res) => {
+      try {
+        await engine.set(req.body?.engine);
+        res.json(engineState());
+      } catch (error) {
+        if (error instanceof EngineLocked) return res.status(409).json({ error: error.message });
+        if (error instanceof EngineUnavailable) return res.status(400).json({ error: error.message });
+        console.error("[scribe] failed to switch engine:", error);
+        res.status(500).json({ error: "internal error" });
+      }
+    });
+  }
+
   app.use(createLibraryRouter({ config, liveSessionId, isRecording }));
   app.use(createAudioRouter({ config }));
 
@@ -219,27 +253,27 @@ if (process.argv[1] && import.meta.url.endsWith(path.basename(process.argv[1])))
   });
 
   const config = loadConfig();
-  const local = createLocalSttClient(config);
-  const sidecar = createLocalSttSidecar(config);
-  const stt = createTranscriber(config, {
-    groq: config.groqApiKey ? createGroqClient(config) : null,
-    local,
+  // Created here rather than inside createApp so the engine's lock and the
+  // routes read the same sessions.
+  const sessions = new Map<string, Session>();
+  const engine = createEngine({
+    config,
+    sessionsLive: () => [...sessions.values()].some((s) => s.isRecording),
   });
-  if (config.sttEngine !== "groq") {
-    sidecar.start();
-    for (const signal of ["SIGINT", "SIGTERM"] as const) {
-      process.once(signal, () => {
-        sidecar.stop();
-        process.exit(0);
-      });
-    }
+  engine.start();
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.once(signal, () => {
+      // Wait for the sidecar to exit so nothing is left holding the port.
+      void engine.stop().finally(() => process.exit(0));
+    });
   }
   const summariser = createSummariser(config);
 
   const deps: SessionDeps = {
-    transcribe: (input) => stt.transcribe(input),
+    transcribe: (input) => engine.transcriber.transcribe(input),
     running: (transcript, previous) => summariser.running(transcript, previous),
     final: (transcript) => summariser.final(transcript),
+    engine: () => engine.current(),
   };
 
   void (async () => {
@@ -274,22 +308,24 @@ if (process.argv[1] && import.meta.url.endsWith(path.basename(process.argv[1])))
     // that asks the OS to open a folder. Express's default binds every
     // interface, which on a café network hands all of that to whoever else is
     // on the wifi. Nothing here is meant to leave the machine.
-    createApp(config, deps, restoredSessions).listen(config.port, "127.0.0.1", async () => {
+    createApp(config, deps, restoredSessions, { engine, sessions }).listen(config.port, "127.0.0.1", async () => {
       console.log(`[scribe] listening on http://localhost:${config.port}`);
       // Informational only: the per-chunk decision lives in stt.ts.
-      switch (config.sttEngine) {
-        case "groq":
-          console.log("[scribe] speech-to-text: Groq (cloud)");
-          break;
-        case "local":
-          console.log(
-            `[scribe] speech-to-text: local Whisper only (${config.localSttModel}); chunks fail until it is ready`,
-          );
-          break;
-        case "auto":
-          console.log(
-            `[scribe] speech-to-text: local Whisper (${config.localSttModel}) once loaded, Groq until then`,
-          );
+      const current = engine.current();
+      const model =
+        current === "parakeet"
+          ? `${config.parakeetModel.repo}/${config.parakeetModel.file}`
+          : config.whisperModel;
+      if (current === "groq") {
+        console.log("[scribe] speech-to-text: Groq (cloud)");
+      } else if (config.sttEngine === "local") {
+        console.log(
+          `[scribe] speech-to-text: ${engineLabel(current)} only (${model}); chunks fail until it is ready`,
+        );
+      } else {
+        console.log(
+          `[scribe] speech-to-text: ${engineLabel(current)} (${model}) once loaded, Groq until then`,
+        );
       }
     });
   })();

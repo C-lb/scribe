@@ -48,7 +48,8 @@ describe("loadConfig", () => {
     expect(c.sttEngine).toBe("auto");
     expect(c.localSttPort).toBe(4748);
     expect(c.localSttUrl).toBe("http://127.0.0.1:4748");
-    expect(c.localSttModel).toBe("mlx-community/whisper-large-v3-turbo");
+    expect(c.whisperModel).toBe("mlx-community/whisper-large-v3-turbo");
+    expect(c.localSttWsUrl).toBe("ws://127.0.0.1:4748/stream");
   });
 
   it("lets GROQ_API_KEY be absent only when SCRIBE_STT=local", () => {
@@ -66,5 +67,36 @@ describe("loadConfig", () => {
     const c = loadConfig({ ...base, SCRIBE_LOCAL_STT_PORT: "9999" } as NodeJS.ProcessEnv);
     expect(c.localSttUrl).toBe("http://127.0.0.1:9999");
     expect(() => loadConfig({ ...base, SCRIBE_STT: "voicebox" } as NodeJS.ProcessEnv)).toThrow(/SCRIBE_STT/);
+  });
+
+  it("config: SCRIBE_PARAKEET_MODEL defaults to the pinned Q8_0", () => {
+    const c = loadConfig({ ...base } as NodeJS.ProcessEnv);
+    expect(c.parakeetModel).toEqual({
+      repo: "handy-computer/parakeet-unified-en-0.6b-gguf",
+      file: "parakeet-unified-en-0.6b-Q8_0.gguf",
+      revision: "7e948f21b7bdbac698d3318db9d350f1096f3b6c",
+    });
+  });
+
+  it("config: SCRIBE_PARAKEET_MODEL parses repo/file.gguf@rev", () => {
+    const c = loadConfig({
+      ...base,
+      SCRIBE_PARAKEET_MODEL: "someone/parakeet-gguf/parakeet-Q4_K.gguf@abc123",
+    } as NodeJS.ProcessEnv);
+    expect(c.parakeetModel).toEqual({
+      repo: "someone/parakeet-gguf",
+      file: "parakeet-Q4_K.gguf",
+      revision: "abc123",
+    });
+    expect(() =>
+      loadConfig({ ...base, SCRIBE_PARAKEET_MODEL: "no-revision/x.gguf" } as NodeJS.ProcessEnv),
+    ).toThrow(/SCRIBE_PARAKEET_MODEL/);
+  });
+
+  it("config: SCRIBE_STREAM=false disables streaming (default true)", () => {
+    expect(loadConfig({ ...base } as NodeJS.ProcessEnv).streamEnabled).toBe(true);
+    expect(
+      loadConfig({ ...base, SCRIBE_STREAM: "false" } as NodeJS.ProcessEnv).streamEnabled,
+    ).toBe(false);
   });
 });

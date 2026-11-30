@@ -10,3 +10,6 @@ dist/
 # transcribe.cpp checkout and build, plus spike scratch
 stt/vendor/
 spike/
+
+# Engine picker choice (written beside the sessions folder)
+engine.json
