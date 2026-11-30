@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 import wave
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
@@ -169,6 +169,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"text": text, "duration": round(time.time() - started, 3)})
 
 
+def make_server(port: int, host: str = "127.0.0.1") -> ThreadingHTTPServer:
+    """The HTTP server main() runs; a function so tests can run it in-process.
+
+    Threaded so /health answers while a chunk decodes: Scribe polls it every
+    5 s with a 1.5 s timeout, and a single-threaded server would make it wait
+    behind the whole decode. `lock` still runs one transcription at a time."""
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    return server
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
@@ -178,7 +189,7 @@ def main() -> None:
 
     threading.Thread(target=watch_parent, daemon=True).start()
     threading.Thread(target=warm_up, daemon=True).start()
-    server = HTTPServer(("127.0.0.1", args.port), Handler)
+    server = make_server(args.port)
     log(f"listening on http://127.0.0.1:{args.port}")
     try:
         server.serve_forever()

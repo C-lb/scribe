@@ -183,6 +183,11 @@ export function createEngine(deps: EngineDeps): EngineManager {
   }
 
   let chosen = initial();
+  /** The last answer from the running sidecar, kept so a /health that
+   *  times out mid-decode does not wipe the readout. Cleared on a switch and
+   *  whenever the sidecar is found stopped, so it only ever describes the
+   *  process that is running now. */
+  let lastGood: { engine: LocalKind; report: SidecarReport } | null = null;
   let started = false;
   // Switches run one at a time, so two quick PUTs cannot interleave a stop
   // and a start and leave two sidecars fighting over the port.
@@ -202,6 +207,7 @@ export function createEngine(deps: EngineDeps): EngineManager {
     if (next !== chosen) {
       const previous = chosen;
       if (isLocal(previous)) await sidecarFor(previous).stop();
+      lastGood = null;
       chosen = next;
       if (started && isLocal(next)) sidecarFor(next).start();
       log(`speech-to-text switched to ${engineLabel(next)}`);
@@ -267,15 +273,26 @@ export function createEngine(deps: EngineDeps): EngineManager {
     // Asked after the fetch, so a sidecar that exits mid-request reads as
     // stopped rather than starting.
     if (!health) {
-      return { state: sidecarFor(engine).running() ? "starting" : "stopped", footprintMb: null, behindMs: null };
+      if (!sidecarFor(engine).running()) {
+        lastGood = null;
+        return { state: "stopped", footprintMb: null, behindMs: null };
+      }
+      // Running but not answering: still starting if it has never answered,
+      // otherwise busy, and its last reading still stands.
+      if (lastGood && lastGood.engine === engine && current() === engine) return lastGood.report;
+      return { state: "starting", footprintMb: null, behindMs: null };
     }
     const state: SidecarState =
       health.state ?? (health.error ? "error" : health.ready === true ? "ready" : "loading");
-    return {
+    const report: SidecarReport = {
       state,
       footprintMb: typeof health.footprintMb === "number" ? health.footprintMb : null,
       behindMs: typeof health.behindMs === "number" ? health.behindMs : null,
     };
+    // Only a switch can change current() between the fetch and here; a
+    // reading taken across one belongs to neither sidecar.
+    if (current() === engine) lastGood = { engine, report };
+    return report;
   }
 
   return {

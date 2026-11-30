@@ -197,3 +197,64 @@ describe("createEngine", () => {
     expect(h.order).not.toContain("stop whisper");
   });
 });
+
+describe("sidecar()", () => {
+  /** A /health that answers `answers` times with the body, then hangs, as a
+   *  single-threaded sidecar does while it decodes a chunk. */
+  async function healthThatStalls(body: Record<string, unknown>, answers: number) {
+    const { createServer } = await import("node:http");
+    let served = 0;
+    const server = createServer((_req, res) => {
+      if (served++ >= answers) return; // never answers; the client times out
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(body));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    return { server, port: (server.address() as { port: number }).port };
+  }
+
+  it(
+    "a timed-out /health on a running sidecar keeps the last good reading",
+    async () => {
+      const fake = await healthThatStalls({ ready: true, model: "m", footprintMb: 900, error: null }, 1);
+      const h = harness({
+        files: { [engineFilePath(config())]: JSON.stringify({ engine: "whisper" }) },
+      });
+      const engine = createEngine({
+        config: config({ SCRIBE_LOCAL_STT_PORT: String(fake.port) }),
+        sessionsLive: () => false,
+        ...h.deps,
+      });
+      engine.start();
+      expect(await engine.sidecar()).toEqual({ state: "ready", footprintMb: 900, behindMs: null });
+      // Mid-decode: the fetch times out, but the process is still running.
+      expect(await engine.sidecar()).toEqual({ state: "ready", footprintMb: 900, behindMs: null });
+
+      // A different sidecar never inherits the old one's reading.
+      await engine.set("parakeet");
+      expect((await engine.sidecar())?.state).toBe("starting");
+      expect((await engine.sidecar())?.footprintMb).toBeNull();
+      fake.server.closeAllConnections();
+      fake.server.close();
+    },
+    15_000,
+  );
+
+  it("a sidecar that has stopped reads as stopped, not its last reading", async () => {
+    const fake = await healthThatStalls({ ready: true, model: "m", footprintMb: 900, error: null }, 1);
+    const h = harness({
+      files: { [engineFilePath(config())]: JSON.stringify({ engine: "whisper" }) },
+    });
+    const engine = createEngine({
+      config: config({ SCRIBE_LOCAL_STT_PORT: String(fake.port) }),
+      sessionsLive: () => false,
+      ...h.deps,
+    });
+    engine.start();
+    expect((await engine.sidecar())?.footprintMb).toBe(900);
+    fake.server.closeAllConnections();
+    fake.server.close();
+    await engine.stop();
+    expect(await engine.sidecar()).toEqual({ state: "stopped", footprintMb: null, behindMs: null });
+  });
+});
