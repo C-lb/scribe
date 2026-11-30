@@ -61,3 +61,7 @@ Both models spelled the term consistently within the hour. "IFS" appeared 14 or 
 2. **The stream restarts about every 20 minutes** at a chunk boundary, with the current sample offset, to cap memory.
 3. **Words come from tokens.** Committed tokens are joined into words with their times, because the model returns no word list.
 4. **Tentative text is always empty** for this model with the default commit policy. The live line will show committed text only, about 1.5 s behind the speaker.
+
+## Correction, 30 Nov 2026
+
+The answer to question 7 assumed a glossary passed as `vocabulary` would reach the live stream, and it does not. The vendored transcribe.cpp applies vocabulary only in its offline decoders: its streaming API logs "vocabulary terms are not applied on the streaming API yet" and drops the terms (`src/arch/parakeet/model.cpp`, around line 3494). As a result, a glossary cannot fix Kenan-Flagler or Paydex on streamed lines. It reaches only the chunks that fall back to a whole-chunk `run()`, and every line still passes through Scribe's edit-distance term correction afterwards. Re-decoding each chunk with `run(vocabulary=...)` would bring the glossary back to every line, but it was not built.

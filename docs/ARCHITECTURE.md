@@ -7,7 +7,7 @@ bottom for people who want the numbers.
 ## The short version
 
 You press record. Scribe listens through your microphone and turns the sound into words
-in two ways at once. A live stream shows words within a second or two, and the sound is
+in two ways at once. A live stream shows words within two or three seconds, and the sound is
 also chopped into small pieces that become the saved transcript lines. Scribe glues the
 words back together into a transcript. While that happens, it also keeps writing a summary of
 what has been said so far. When you press stop, it writes the full notes.
@@ -80,8 +80,8 @@ choice is locked while a recording is running.
   While you speak, the browser sends the microphone sound to the server every half
   second, and the server passes it to the sidecar. The sidecar answers with words it has
   settled on, each with a start and end time, and with how far into the recording it is
-  sure of. The browser shows these words as a live line within a second or two, long
-  before the first twenty second piece is complete.
+  sure of. The browser shows these words as a live line within two or three seconds,
+  long before the first twenty second piece is complete.
 - **Whisper** is a model made by OpenAI. It also runs on your Mac, but it only reads
   whole pieces, so a line appears after the piece ends. This is how Scribe worked before
   Parakeet was added.
@@ -99,14 +99,40 @@ decide where lines start and end. When a piece arrives, the server asks the stre
 the words that fall inside that piece's time span. A span counts as complete once the
 stream's "settled" point has moved past its end. If that has not happened within five
 seconds, the piece is transcribed the old way instead: by Groq when a key is set and
-`SCRIBE_STT` is not `local`, and by the local sidecar otherwise. This is why a dropped
-network connection or a restarted sidecar costs nothing: the audio is already in the
-piece.
+`SCRIBE_STT` is not `local`, and by the local sidecar otherwise.
+
+**A gap in the stream sends its piece to the fallback.** The server records which
+stretch of the recording each stream connection heard. A connection covers the span from
+the sample it started at to its settled point. When a stream is lost (the sidecar
+crashes, the network drops, the server restarts, or the browser reconnects before the
+sidecar sent its last words), the audio between the old stream's settled point and the
+new stream's starting sample was never turned into words. A piece whose span crosses
+such a gap is therefore transcribed the old way, from the audio already in the piece,
+instead of being cut short. The first stream of a recording may start up to a second
+late without counting as a gap, because the browser's first 100 to 300 ms go nowhere
+while the connection opens.
 
 **The stream restarts itself.** Over the spike's one hour replay, the sidecar's memory
 grew by about 4.3 MB a minute, because the native stream keeps its whole history. So after
 every 20 minutes of audio the sidecar closes the stream and opens a new one, carrying on
 from the current sample position so times stay on the recording's clock.
+
+**Capitals and punctuation can change at a restart.** How each native stream begins
+decides whether Parakeet writes cased, punctuated text or plain lowercase, and it keeps
+that style for the life of the stream. As a result, each reconnect and each 20-minute
+restart can switch the transcript between a cased stretch and a lowercase one.
+
+**The glossary does not reach the stream.** The server hands the course's terms to the
+sidecar, but the vendored transcribe.cpp ignores vocabulary on its streaming API and logs
+a warning saying so. Only pieces that fall back to a whole-piece decode get the terms as
+vocabulary. Every line, streamed or not, still goes through the same term correction
+afterwards, which swaps a word for a course term when the two are within a small edit
+distance, so a near miss such as "RAF" for "Raft" is still caught on the stream.
+
+**A crashed sidecar comes back.** If a sidecar exits when nobody asked it to, Scribe
+starts it again after 2 seconds, then 5, then 15, and every 15 seconds after that. The wait
+goes back to 2 seconds once a sidecar has stayed up for a minute. Pieces that arrive while
+it is down take the fallback path.
 
 **The readout.** Next to the timer, the recording bar shows a line such as
 `Parakeet · 410 MB · Load: normal`. The browser refreshes it every 5 seconds, but only
@@ -120,9 +146,11 @@ while the page is visible.
   It reads `normal` when pressure is normal and transcription is no more than 5 seconds
   behind. It reads `heavy` when the system reports warning pressure or transcription is
   more than 5 seconds behind. It reads `critical` when the system reports critical
-  pressure, and then a second line suggests Groq for the next recording. "Behind" on
-  Parakeet is the gap between the audio received and the stream's settled point. On
-  Whisper and Groq it is the age of the oldest piece still waiting for its line.
+  pressure, and then a second line suggests Groq for the next recording, if Groq is one
+  of the engines on offer. "Behind" on Whisper and Groq is the age of the oldest piece
+  still waiting for its line. On Parakeet it is the larger of that age and the gap
+  between the audio received and the stream's settled point, so pieces queued for the
+  fallback after a stream drop still count.
 
 ### 5. Whisper is a guesser, not a listener
 

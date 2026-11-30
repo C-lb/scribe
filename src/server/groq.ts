@@ -8,8 +8,9 @@ export interface TranscribeInput {
   audio: Buffer;
   /** Trailing transcript text, used to keep proper nouns stable across chunks. */
   prompt?: string;
-  /** The course's glossary terms. Parakeet biases on these instead of a
-   *  prompt; Groq and Whisper ignore them (the terms already lead the prompt). */
+  /** The course's glossary terms. Parakeet's whole-chunk decode biases on
+   *  these instead of a prompt (its live stream ignores vocabulary); Groq and
+   *  Whisper ignore them (the terms already lead the prompt). */
   vocabulary?: string[];
 }
 
