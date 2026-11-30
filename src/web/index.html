@@ -35,6 +35,10 @@
       <div class="bar__meta">
         <span id="timer" class="timer">00:00</span>
         <span id="status" class="status" aria-live="polite"></span>
+        <div class="engine-readout">
+          <span id="engine-readout" class="status"></span>
+          <p id="engine-note" class="engine-readout__note" role="status" hidden></p>
+        </div>
       </div>
       <div class="meter" id="meter" hidden>
         <label class="meter__label" id="meter-label" for="mic-select">Input</label>
@@ -71,6 +75,15 @@
           disabled
         >Flag</button>
         <p id="flag-reason" class="actions__reason" hidden></p>
+      </div>
+      <div class="engine-picker">
+        <label class="engine-picker__label" for="engine">Engine</label>
+        <select
+          id="engine"
+          class="course-select"
+          title="Which speech-to-text engine the next recording uses"
+        ></select>
+        <p id="engine-reason" class="actions__reason" aria-live="polite" hidden></p>
       </div>
       <button id="record" class="record" type="button">Start recording</button>
     </header>

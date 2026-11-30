@@ -73,6 +73,19 @@ export function createLocalSttClient(
     return (body.text ?? "").trim();
   }
 
+  /** The sidecar's /health body, or null when it does not answer. */
+  async function health(): Promise<SidecarHealth | null> {
+    try {
+      const res = await fetch(new URL("/health", config.localSttUrl), {
+        signal: AbortSignal.timeout(1500),
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as SidecarHealth;
+    } catch {
+      return null;
+    }
+  }
+
   return {
     async transcribe(input: TranscribeInput): Promise<string> {
       // One retry only: a local failure is not a network blip, and every
@@ -82,18 +95,22 @@ export function createLocalSttClient(
 
     /** True once the sidecar has loaded its model. */
     async ready(): Promise<boolean> {
-      try {
-        const res = await fetch(new URL("/health", config.localSttUrl), {
-          signal: AbortSignal.timeout(1500),
-        });
-        if (!res.ok) return false;
-        const body = (await res.json()) as { ready?: boolean };
-        return body.ready === true;
-      } catch {
-        return false;
-      }
+      return (await health())?.ready === true;
     },
+
+    health,
   };
+}
+
+/** What both sidecars report on GET /health. Whisper has no state or
+ *  behindMs; Parakeet has both. */
+export interface SidecarHealth {
+  ready?: boolean;
+  state?: "loading" | "ready" | "error";
+  footprintMb?: number | null;
+  behindMs?: number;
+  model?: string;
+  error?: string | null;
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));

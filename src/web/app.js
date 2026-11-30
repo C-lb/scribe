@@ -9,6 +9,7 @@ import { createPlayback } from "./playback.js";
 import { createFlags, createFlagKey } from "./flags.js";
 import { createLineEdit } from "./line-edit.js";
 import { createLineActivator } from "./line-click.js";
+import { createEngineView, createEnginePoll } from "./engine.js";
 
 const recordButton = document.getElementById("record");
 const flagButton = document.getElementById("flag");
@@ -179,6 +180,8 @@ function updateCourseReason() {
   courseSelect.disabled = recording;
   courseReasonEl.textContent = reason;
   courseReasonEl.hidden = !reason;
+  // The engine picker locks and unlocks on the same transitions.
+  engineView.render();
 }
 
 /** Flagging only means something while a recording clock is actually
@@ -215,6 +218,17 @@ let timerHandle = null;
 let pinnedToLive = true;
 
 let recording = false;
+
+// The engine picker and the memory/load readout. Locked by the page's own
+// `recording` flag as well as the server's, so it fixes the moment Start is
+// pressed rather than at the next poll.
+const engineView = createEngineView({
+  select: document.getElementById("engine"),
+  reasonEl: document.getElementById("engine-reason"),
+  readoutEl: document.getElementById("engine-readout"),
+  noteEl: document.getElementById("engine-note"),
+  isRecording: () => recording,
+});
 // True once a session has actually begun in this page load. Distinguishes
 // "nothing has happened yet" (page load: stay quiet, the summary pane's own
 // placeholder already explains the wait) from "a session ran and produced no
@@ -1173,3 +1187,6 @@ flagButton.addEventListener("click", () => {
 // (recording state, modifier keys, focus inside a form control) so it can be
 // unit tested on its own -- see tests/flags.test.js.
 document.addEventListener("keydown", createFlagKey({ flags, isRecording: () => recording }));
+
+// Every 5 s while the tab is visible; a hidden tab stops asking.
+createEnginePoll({ refresh: () => engineView.refresh() }).start();

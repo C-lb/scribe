@@ -10,7 +10,7 @@ import {
   type LocalKind,
   type Sidecar,
 } from "./local-stt.js";
-import { createTranscriber, type SttRouter, type Transcriber } from "./stt.js";
+import { createTranscriber, type SttRouter } from "./stt.js";
 
 /**
  * The engine picker: which of Parakeet, Whisper or Groq transcribes, and the
@@ -58,8 +58,26 @@ export interface EngineDeps {
   log?: (message: string) => void;
 }
 
+/**
+ * The running sidecar as the readout shows it. "starting" is a sidecar that
+ * has been spawned but does not answer /health yet (uv resolving, Python
+ * importing); "stopped" is one that is not running at all.
+ */
+export type SidecarState = "starting" | "loading" | "ready" | "error" | "stopped";
+
+export interface SidecarReport {
+  state: SidecarState;
+  /** Its own phys_footprint, from /health; null when it does not answer. */
+  footprintMb: number | null;
+  /** Parakeet's gap between audio received and the commit horizon; null
+   *  from Whisper, which has no stream. */
+  behindMs: number | null;
+}
+
 export interface EngineManager {
   current(): Engine;
+  /** The current engine's sidecar, or null on Groq, which runs nothing. */
+  sidecar(): Promise<SidecarReport | null>;
   /** Parakeet's live stream is on: Tasks 6-8 open the WebSocket only then. */
   streaming(): boolean;
   options(): EngineOption[];
@@ -223,7 +241,7 @@ export function createEngine(deps: EngineDeps): EngineManager {
     };
   }
 
-  const clients: Record<LocalKind, Transcriber> = {
+  const clients: Record<LocalKind, ReturnType<typeof createLocalSttClient>> = {
     whisper: createLocalSttClient(config, "whisper"),
     parakeet: createLocalSttClient(config, "parakeet"),
   };
@@ -242,8 +260,27 @@ export function createEngine(deps: EngineDeps): EngineManager {
     log,
   });
 
+  async function sidecar(): Promise<SidecarReport | null> {
+    const engine = current();
+    if (!isLocal(engine)) return null;
+    const health = await clients[engine].health();
+    // Asked after the fetch, so a sidecar that exits mid-request reads as
+    // stopped rather than starting.
+    if (!health) {
+      return { state: sidecarFor(engine).running() ? "starting" : "stopped", footprintMb: null, behindMs: null };
+    }
+    const state: SidecarState =
+      health.state ?? (health.error ? "error" : health.ready === true ? "ready" : "loading");
+    return {
+      state,
+      footprintMb: typeof health.footprintMb === "number" ? health.footprintMb : null,
+      behindMs: typeof health.behindMs === "number" ? health.behindMs : null,
+    };
+  }
+
   return {
     current,
+    sidecar,
     streaming: () => chosen === "parakeet" && config.streamEnabled,
     options,
     set,

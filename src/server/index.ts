@@ -12,6 +12,7 @@ import { sameOriginOnly } from "./same-origin.js";
 import { snapshotLibrary, defaultTitle, readLibrary, writeLibrary, setEntry } from "./library.js";
 import { exportSessionQuietly } from "./obsidian.js";
 import { attachStreamRelay, type StreamRelay } from "./stream-relay.js";
+import { loadLevel, readPressure as readSystemPressure, type Pressure } from "./load.js";
 
 // __dirname does not exist in ES modules.
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -35,6 +36,8 @@ export interface AppOptions {
    *  before Session.stop() so the stream's last words reach StreamLines
    *  while the final chunk's take() is still waiting for them. */
   finishStream?: (sessionId: string) => Promise<void>;
+  /** macOS memory pressure for the load readout; injectable for tests. */
+  readPressure?: () => Promise<Pressure | null>;
 }
 
 export function createApp(
@@ -243,8 +246,38 @@ export function createApp(
       locked: liveSessionId() !== null,
     });
 
-    app.get("/api/engine", (_req, res) => {
-      res.json(engineState());
+    const readPressure = options.readPressure ?? (() => readSystemPressure());
+
+    // The readout's figures. Read per request: one /health fetch and one
+    // sysctl, run side by side, at the browser's 5 s poll.
+    const metrics = async () => {
+      const [sidecar, pressure] = await Promise.all([engine.sidecar(), readPressure()]);
+      const live = liveSessionId();
+      // On the stream, the sidecar knows how far its commit horizon trails
+      // the audio. Off it, the oldest chunk still waiting for a line says
+      // the same thing.
+      const behindMs =
+        engine.streaming() && sidecar?.behindMs != null
+          ? sidecar.behindMs
+          : live !== null
+            ? sessions.get(live)!.behindMs
+            : 0;
+      return {
+        sidecar: sidecar?.state ?? null,
+        footprintMb: sidecar?.footprintMb ?? null,
+        behindMs,
+        pressure,
+        load: loadLevel({ pressure, behindMs }),
+      };
+    };
+
+    app.get("/api/engine", async (_req, res) => {
+      try {
+        res.json({ ...engineState(), ...(await metrics()) });
+      } catch (error) {
+        console.error("[scribe] failed to read the engine state:", error);
+        res.status(500).json({ error: "internal error" });
+      }
     });
 
     app.put("/api/engine", express.json(), async (req, res) => {

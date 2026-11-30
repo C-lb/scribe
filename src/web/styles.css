@@ -977,6 +977,48 @@ body{ grid-template-rows:auto auto 1fr; }
 }
 .flag-control .actions__reason{ max-width:170px; }
 
+/* ── Engine picker ────────────────────────────────────────────────────────────
+   The course picker's stacked shape and select, beside the record button.
+   The label takes --ink-2, not --ink-3: --ink-3 is for non-text marks. The
+   reason line is wider than the course one, since a server error can be a
+   full sentence, and it wraps rather than truncates so it is read whole. */
+.engine-picker{
+  display:flex;
+  flex-direction:column;
+  gap:var(--s1);
+  flex:none;
+  min-width:0;
+}
+.engine-picker__label{
+  display:block;
+  font-size:var(--t-cap);
+  line-height:var(--lh-tight);
+  letter-spacing:var(--tr-cap);
+  color:var(--ink-2);
+}
+.engine-picker .actions__reason{ max-width:220px; }
+
+/* ── Engine readout ───────────────────────────────────────────────────────────
+   "Parakeet · 410 MB · Load: normal" beside the status line, in the status
+   line's own type. Heavy and critical turn amber: a warning, and the word
+   itself says which, so the colour is never the only signal. */
+.engine-readout{
+  display:flex;
+  flex-direction:column;
+  gap:var(--s2);
+  min-width:0;
+}
+.engine-readout .status{ font-variant-numeric:tabular-nums; }
+.engine-readout .status[data-load="heavy"],
+.engine-readout .status[data-load="critical"]{ color:var(--warn); }
+.engine-readout__note{
+  max-width:260px;
+  font-size:var(--t-cap);
+  line-height:var(--lh-tight);
+  letter-spacing:var(--tr-cap);
+  color:var(--ink-2);
+}
+
 /* ── Print ─────────────────────────────────────────────────────────────────
    "Save as PDF" (app.js) is window.print() on the page as it already stands,
    not a separate export route -- see the README for why a PDF library was

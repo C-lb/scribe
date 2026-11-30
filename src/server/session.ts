@@ -83,6 +83,16 @@ export class Session {
     return this.recording;
   }
 
+  /** When each chunk still waiting for its line arrived, oldest first. The
+   *  queue is FIFO, so the first entry is always the oldest. */
+  private readonly pendingSince: number[] = [];
+
+  /** How long the oldest chunk still waiting for a line has waited; 0 when
+   *  none is. The readout's "behind" off the Parakeet stream. */
+  get behindMs(): number {
+    return this.pendingSince.length === 0 ? 0 : Math.max(0, this.now() - this.pendingSince[0]);
+  }
+
   /** The course terms, as the stream relay hands them to the sidecar. The
    *  same list correct() and the chunk fallback use. */
   get vocabulary(): string[] {
@@ -201,7 +211,12 @@ export class Session {
     endMs: number;
     audio: Buffer;
   }): Promise<void> {
-    await this.enqueue(() => this.processChunk(input));
+    this.pendingSince.push(this.now());
+    try {
+      await this.enqueue(() => this.processChunk(input));
+    } finally {
+      this.pendingSince.shift();
+    }
   }
 
   /**

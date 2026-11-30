@@ -433,12 +433,27 @@ describe("same-origin gate on state-changing routes", () => {
 });
 
 describe("engine routes", () => {
-  async function appWithEngine(stopMs = 0, { streams = false } = {}) {
+  async function appWithEngine(
+    stopMs = 0,
+    {
+      streams = false,
+      sttPort = 1,
+      readPressure = async () => 1 as const,
+      transcribe = vi.fn().mockResolvedValue("hello world"),
+    }: {
+      streams?: boolean;
+      sttPort?: number;
+      readPressure?: () => Promise<1 | 2 | 4 | null>;
+      transcribe?: ReturnType<typeof vi.fn>;
+    } = {},
+  ) {
     const dir = await mkdtemp(path.join(tmpdir(), "scribe-engine-"));
     const config = loadConfig({
       GROQ_API_KEY: "gsk_test",
       ANTHROPIC_API_KEY: "sk-ant-test",
       SCRIBE_SESSIONS_DIR: dir,
+      // Port 1 by default: nothing listens there, so /health is unreachable.
+      SCRIBE_LOCAL_STT_PORT: String(sttPort),
     } as NodeJS.ProcessEnv);
     const sessions = new Map<string, Session>();
     const sidecar = () => ({
@@ -459,7 +474,7 @@ describe("engine routes", () => {
       log: () => {},
     });
     const deps = {
-      transcribe: vi.fn().mockResolvedValue("hello world"),
+      transcribe,
       running: vi.fn().mockResolvedValue({
         topics: [], keyPoints: [], definitions: [], flagged: [], openQuestions: [],
       }),
@@ -469,9 +484,25 @@ describe("engine routes", () => {
       // waiting for it, which the other engine tests have no use for.
       ...(streams ? { streaming: () => engine.streaming() } : {}),
     };
-    const server = createApp(config, deps, [], { engine, sessions }).listen(0);
+    const server = createApp(config, deps, [], { engine, sessions, readPressure }).listen(0);
     const port = (server.address() as { port: number }).port;
     return { base: `http://127.0.0.1:${port}`, server, dir };
+  }
+
+  /** A stand-in sidecar that answers only /health, with whatever body the
+   *  test hands it. */
+  async function fakeHealth(body: Record<string, unknown>) {
+    const { createServer } = await import("node:http");
+    const server = createServer((req, res) => {
+      if (req.url !== "/health") {
+        res.statusCode = 404;
+        return res.end();
+      }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(body));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    return { server, port: (server.address() as { port: number }).port };
   }
 
   const put = (base: string, engine: unknown) =>
@@ -562,6 +593,103 @@ describe("engine routes", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     const state = JSON.parse(await readFile(path.join(dir, id, "session.json"), "utf8"));
     expect(state.engine).toBe("whisper");
+    server.close();
+  });
+
+  it("server: GET /api/engine includes footprintMb from the sidecar health", async () => {
+    const sidecar = await fakeHealth({
+      ready: true, state: "ready", footprintMb: 412.4, behindMs: 0, model: "m", error: null,
+    });
+    const { base, server } = await appWithEngine(0, { sttPort: sidecar.port });
+    const body = await (await fetch(`${base}/api/engine`)).json();
+    expect(body.footprintMb).toBe(412.4);
+    expect(body.sidecar).toBe("ready");
+    expect(body.behindMs).toBe(0);
+    expect(body.pressure).toBe(1);
+    expect(body.load).toBe("normal");
+    server.close();
+    sidecar.server.close();
+  });
+
+  it("server: footprintMb is null on groq", async () => {
+    const sidecar = await fakeHealth({ ready: true, model: "m", footprintMb: 900 });
+    const { base, server } = await appWithEngine(0, { sttPort: sidecar.port });
+    expect((await put(base, "groq")).status).toBe(200);
+    const body = await (await fetch(`${base}/api/engine`)).json();
+    expect(body.current).toBe("groq");
+    expect(body.footprintMb).toBeNull();
+    expect(body.sidecar).toBeNull();
+    server.close();
+    sidecar.server.close();
+  });
+
+  it("server: footprintMb is null when the sidecar does not answer", async () => {
+    const { base, server } = await appWithEngine();
+    const body = await (await fetch(`${base}/api/engine`)).json();
+    expect(body.footprintMb).toBeNull();
+    // The fake sidecar never runs, so this is a stopped engine, not one starting.
+    expect(body.sidecar).toBe("stopped");
+    server.close();
+  });
+
+  it("server: reports the sidecar loading until /health says ready", async () => {
+    const sidecar = await fakeHealth({
+      ready: false, state: "loading", footprintMb: 120, behindMs: 0, model: "m", error: null,
+    });
+    const { base, server } = await appWithEngine(0, { sttPort: sidecar.port });
+    const body = await (await fetch(`${base}/api/engine`)).json();
+    expect(body.sidecar).toBe("loading");
+    server.close();
+    sidecar.server.close();
+  });
+
+  it("server: behindMs and load come from the Parakeet sidecar while it streams", async () => {
+    const sidecar = await fakeHealth({
+      ready: true, state: "ready", footprintMb: 400, behindMs: 7200, model: "m", error: null,
+    });
+    const { base, server } = await appWithEngine(0, { sttPort: sidecar.port, streams: true });
+    const body = await (await fetch(`${base}/api/engine`)).json();
+    expect(body.behindMs).toBe(7200);
+    expect(body.load).toBe("heavy");
+    server.close();
+    sidecar.server.close();
+  });
+
+  it("server: off the stream, behindMs is the live session's oldest waiting chunk", async () => {
+    const sidecar = await fakeHealth({ ready: true, model: "m", footprintMb: 900 });
+    let finish: (text: string) => void = () => {};
+    const transcribe = vi.fn(() => new Promise<string>((r) => (finish = r)));
+    const { base, server } = await appWithEngine(0, { sttPort: sidecar.port, transcribe });
+    expect((await put(base, "whisper")).status).toBe(200);
+    expect((await (await fetch(`${base}/api/engine`)).json()).behindMs).toBe(0);
+
+    const { id } = await (await fetch(`${base}/api/sessions`, { method: "POST" })).json();
+    await fetch(`${base}/api/sessions/${id}/chunk`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "audio/wav",
+        "X-Chunk-Index": "1",
+        "X-Chunk-Start-Ms": "0",
+        "X-Chunk-End-Ms": "20000",
+      },
+      body: Buffer.from("fake wav"),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const waiting = (await (await fetch(`${base}/api/engine`)).json()).behindMs;
+    expect(waiting).toBeGreaterThanOrEqual(100);
+
+    finish("hello");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect((await (await fetch(`${base}/api/engine`)).json()).behindMs).toBe(0);
+    server.close();
+    sidecar.server.close();
+  });
+
+  it("server: critical pressure makes the load critical", async () => {
+    const { base, server } = await appWithEngine(0, { readPressure: async () => 4 });
+    const body = await (await fetch(`${base}/api/engine`)).json();
+    expect(body.pressure).toBe(4);
+    expect(body.load).toBe("critical");
     server.close();
   });
 });
