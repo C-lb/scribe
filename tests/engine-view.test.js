@@ -39,10 +39,18 @@ describe("formatReadout", () => {
 });
 
 describe("loadNote", () => {
+  const groqOn = [{ id: "parakeet", available: true }, { id: "groq", available: true }];
+  const groqOff = [{ id: "parakeet", available: true }, { id: "groq", available: false, reason: "SCRIBE_STT=local keeps audio on this Mac" }];
+
   it("adds one line only when the load is critical", () => {
-    expect(loadNote("critical")).toBe("Memory is tight. Groq would lighten the next recording.");
-    expect(loadNote("heavy")).toBe("");
-    expect(loadNote("normal")).toBe("");
+    expect(loadNote("critical", groqOn)).toBe("Memory is tight. Groq would lighten the next recording.");
+    expect(loadNote("heavy", groqOn)).toBe("");
+    expect(loadNote("normal", groqOn)).toBe("");
+  });
+
+  it("never suggests Groq when Groq is not an available option", () => {
+    expect(loadNote("critical", groqOff)).toBe("");
+    expect(loadNote("critical", [])).toBe("");
   });
 });
 

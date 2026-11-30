@@ -36,9 +36,11 @@ export function formatReadout({ current, footprintMb, load, sidecar = "ready" })
   return `${name} · ${memory} · Load: ${load}`;
 }
 
-/** The one extra line under the readout, only at critical. */
-export function loadNote(load) {
-  return load === "critical" ? "Memory is tight. Groq would lighten the next recording." : "";
+/** The one extra line under the readout, only at critical, and only when
+ *  Groq is an option the picker would actually take. */
+export function loadNote(load, options = []) {
+  const groq = options.some((o) => o.id === "groq" && o.available);
+  return load === "critical" && groq ? "Memory is tight. Groq would lighten the next recording." : "";
 }
 
 /**
@@ -130,7 +132,7 @@ export function createEngineView({ select, reasonEl, readoutEl, noteEl, isRecord
     readoutEl.textContent = formatReadout(state);
     readoutEl.dataset.load = state.load;
     readoutEl.title = "Engine, the memory its model uses, and how hard the Mac is working";
-    const note = loadNote(state.load);
+    const note = loadNote(state.load, state.options ?? []);
     noteEl.textContent = note;
     noteEl.hidden = !note;
   }
