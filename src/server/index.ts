@@ -348,6 +348,9 @@ if (process.argv[1] && import.meta.url.endsWith(path.basename(process.argv[1])))
   const deps: SessionDeps = {
     transcribe: (input) => engine.transcriber.transcribe(input),
     fallback: (input) => engine.transcriber.fallback(input),
+    // Local Parakeet only. Engine switches are locked while a session is
+    // live, so a streaming session always finds Parakeet here.
+    redecode: (input) => engine.redecode(input),
     // Read per session, inside POST /api/sessions' engine reservation.
     streaming: () => engine.streaming(),
     running: (transcript, previous) => summariser.running(transcript, previous),

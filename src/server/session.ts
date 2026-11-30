@@ -31,6 +31,11 @@ export interface SessionDeps {
   /** Read once per session, at create or restore: true gives the session its
    *  own StreamLines. index.ts wires it to engine.streaming(). */
   streaming?: () => boolean;
+  /** Decodes a chunk once more on the local Parakeet sidecar, with the
+   *  glossary as vocabulary, since the streaming API ignores vocabulary.
+   *  Local only, never Groq: a failure keeps the stream's text. index.ts
+   *  wires it to the engine's Parakeet client. */
+  redecode?(input: TranscribeInput): Promise<string>;
   /** A ready-made StreamLines, taking precedence over streaming(). Tests use
    *  it; the shared deps object in index.ts must never carry one, since every
    *  session would then share the same stream. */
@@ -69,6 +74,8 @@ export class Session {
   private failedChunks = 0;
   /** Chunks whose whole transcript was a Whisper silence artefact, dropped unwritten. */
   private silenceArtefacts = 0;
+  /** A failed glossary re-decode is logged once per session, not per chunk. */
+  private redecodeFailureLogged = false;
   private audioSeconds = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private recording = true;
@@ -311,7 +318,9 @@ export class Session {
   /**
    * The stream's committed words for this span when it has them, else a
    * transcription. A null take() (stream late, lost or never connected) goes
-   * to the fallback; "" is a genuinely silent span and is used as is.
+   * to the fallback; "" is a genuinely silent span. With a glossary, a
+   * streamed span (silent ones included) is decoded again with it; see
+   * redecode().
    */
   private async transcribeChunk(input: { startMs: number; endMs: number; audio: Buffer }): Promise<string> {
     if (this.stream) {
@@ -321,7 +330,7 @@ export class Session {
       // now; after the final reply there may never be another.
       const { committed, tentative } = this.stream.live;
       this.events.publish({ type: "live", committed, tentative });
-      if (streamed !== null) return streamed;
+      if (streamed !== null) return this.redecode(input.audio, streamed);
     }
     // Built only here, off the stream path: the stream needs no bias prompt.
     // Terms go in front of the trailing transcript, not instead of it.
@@ -335,6 +344,29 @@ export class Session {
     const request = { audio: input.audio, prompt, vocabulary };
     if (this.stream && this.deps.fallback) return this.deps.fallback(request);
     return this.deps.transcribe(request);
+  }
+
+  /**
+   * The stream ignores vocabulary, so a session with glossary terms decodes
+   * each streamed chunk again on the sidecar's second model, which honours it.
+   * A silent span is re-decoded too: Parakeet does not invent speech on
+   * silence the way Whisper does, filterChunkText() still runs on the result,
+   * and the stream may have dropped a quiet word the full decode keeps. Any
+   * failure keeps the stream's text; this path never reaches Groq.
+   */
+  private async redecode(audio: Buffer, streamed: string): Promise<string> {
+    if (!this.deps.redecode || this.terms.length === 0) return streamed;
+    try {
+      return await this.deps.redecode({ audio, vocabulary: this.terms });
+    } catch (error) {
+      if (!this.redecodeFailureLogged) {
+        this.redecodeFailureLogged = true;
+        console.warn(
+          `[scribe] glossary re-decode failed, keeping stream text (logged once per session): ${String(error)}`,
+        );
+      }
+      return streamed;
+    }
   }
 
   /**

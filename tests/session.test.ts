@@ -508,6 +508,105 @@ describe("Session with a Parakeet stream", () => {
     expect(state.silenceArtefacts).toBe(expectedState.silenceArtefacts);
   });
 
+  describe("glossary re-decode", () => {
+    const glossarySession = async (deps: Partial<SessionDeps>, terms = ["Paydex"]) => {
+      const config = await testConfig({ SCRIBE_SUMMARY_INTERVAL_MINUTES: "0" });
+      return Session.create(config, { ...okDeps(), ...deps }, terms);
+    };
+
+    it("glossary session: stream text is replaced by the local re-decode", async () => {
+      const stream = quickStream();
+      const redecode = vi.fn().mockResolvedValue("the paydex score");
+      const fallback = vi.fn().mockResolvedValue("never");
+      const transcribe = vi.fn().mockResolvedValue("never");
+      const session = await glossarySession({ stream, redecode, fallback, transcribe });
+      commit(stream, 1, "the payback score");
+      const audio = Buffer.from("chunk one wav");
+
+      await session.ingestChunk({ ...chunk(1), audio });
+
+      expect(redecode).toHaveBeenCalledTimes(1);
+      expect(redecode.mock.calls[0][0].audio).toBe(audio);
+      expect(redecode.mock.calls[0][0].vocabulary).toEqual(["Paydex"]);
+      expect(fallback).not.toHaveBeenCalled();
+      expect(transcribe).not.toHaveBeenCalled();
+      // correct() still runs on the re-decoded text.
+      expect((await transcriptLines(session.dir)).map((l) => l.text)).toEqual(["the Paydex score"]);
+    });
+
+    it("re-decodes a silent stream span too, and keeps the silence filter", async () => {
+      const stream = quickStream();
+      const redecode = vi.fn().mockResolvedValueOnce("Thank you.").mockResolvedValueOnce("a word");
+      const session = await glossarySession({ stream, redecode });
+      stream.apply({ committedWords: [], committedThroughMs: 40_000, tentative: "" });
+
+      await session.ingestChunk(chunk(1));
+      await session.ingestChunk(chunk(2));
+
+      expect(redecode).toHaveBeenCalledTimes(2);
+      // Chunk 1's artefact is dropped by filterChunkText(); chunk 2 recovers a word.
+      expect((await transcriptLines(session.dir)).map((l) => [l.index, l.text])).toEqual([[2, "a word"]]);
+    });
+
+    it("no glossary: stream text used, local not called", async () => {
+      const stream = quickStream();
+      const redecode = vi.fn().mockResolvedValue("never");
+      const session = await glossarySession({ stream, redecode }, []);
+      commit(stream, 1, "the payback score");
+
+      await session.ingestChunk(chunk(1));
+
+      expect(redecode).not.toHaveBeenCalled();
+      expect((await transcriptLines(session.dir)).map((l) => l.text)).toEqual(["the payback score"]);
+    });
+
+    it("re-decode throws -> stream text kept, line not failed, Groq not called", async () => {
+      const stream = quickStream();
+      const redecode = vi.fn().mockRejectedValue(new Error("local Parakeet is unavailable: loading"));
+      const fallback = vi.fn().mockResolvedValue("groq");
+      const transcribe = vi.fn().mockResolvedValue("groq");
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const session = await glossarySession({ stream, redecode, fallback, transcribe });
+        commit(stream, 1, "the payback score");
+        commit(stream, 2, "second");
+
+        await session.ingestChunk(chunk(1));
+        await session.ingestChunk(chunk(2));
+
+        expect(redecode).toHaveBeenCalledTimes(2);
+        expect(fallback).not.toHaveBeenCalled();
+        expect(transcribe).not.toHaveBeenCalled();
+        const lines = await transcriptLines(session.dir);
+        expect(lines.map((l) => [l.text, l.failed])).toEqual([
+          ["the payback score", false],
+          ["second", false],
+        ]);
+        const state = JSON.parse(await readFile(path.join(session.dir, "session.json"), "utf8"));
+        expect(state.failedChunks).toBe(0);
+        // Logged once per session, not once per chunk.
+        expect(warn.mock.calls.filter((c) => String(c[0]).includes("re-decode")).length).toBe(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("take() null with glossary -> fallback() as before, no re-decode", async () => {
+      const stream = quickStream();
+      const redecode = vi.fn().mockResolvedValue("never");
+      const fallback = vi.fn().mockResolvedValue("fell back");
+      const session = await glossarySession({ stream, redecode, fallback });
+
+      // Nothing committed: take() times out with null.
+      await session.ingestChunk(chunk(1));
+
+      expect(redecode).not.toHaveBeenCalled();
+      expect(fallback).toHaveBeenCalledTimes(1);
+      expect(fallback.mock.calls[0][0].vocabulary).toEqual(["Paydex"]);
+      expect((await transcriptLines(session.dir)).map((l) => l.text)).toEqual(["fell back"]);
+    });
+  });
+
   it("gets its own StreamLines when the engine is streaming, and none otherwise", async () => {
     const on = await makeSession({ streaming: () => true });
     const on2 = await makeSession({ streaming: () => true });

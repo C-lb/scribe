@@ -110,7 +110,10 @@ new stream's starting sample was never turned into words. A piece whose span cro
 such a gap is therefore transcribed the old way, from the audio already in the piece,
 instead of being cut short. The first stream of a recording may start up to a second
 late without counting as a gap, because the browser's first 100 to 300 ms go nowhere
-while the connection opens.
+while the connection opens. That allowance covers only the first second of the
+recording. A session restored after a server restart also opens its new stream a little
+late, but nobody heard the audio it missed, so the piece that spans the restart still
+goes to the fallback.
 
 **The stream restarts itself.** Over the spike's one hour replay, the sidecar's memory
 grew by about 4.3 MB a minute, because the native stream keeps its whole history. So after
@@ -122,12 +125,29 @@ decides whether Parakeet writes cased, punctuated text or plain lowercase, and i
 that style for the life of the stream. As a result, each reconnect and each 20-minute
 restart can switch the transcript between a cased stretch and a lowercase one.
 
-**The glossary does not reach the stream.** The server hands the course's terms to the
-sidecar, but the vendored transcribe.cpp ignores vocabulary on its streaming API and logs
-a warning saying so. Only pieces that fall back to a whole-piece decode get the terms as
-vocabulary. Every line, streamed or not, still goes through the same term correction
-afterwards, which swaps a word for a course term when the two are within a small edit
-distance, so a near miss such as "RAF" for "Raft" is still caught on the stream.
+**Stream lines are decoded again with the glossary.** The vendored transcribe.cpp
+ignores vocabulary on its streaming API, so the stream itself is never biased toward the
+course's terms. Its whole-clip decode does honour vocabulary, however, and the sidecar
+runs that decode on a second copy of the model, so it can work while the stream keeps
+going. When a session has at least one glossary term, each piece the stream covered is
+therefore sent once more to the sidecar's `/transcribe` with the terms as vocabulary,
+and that text becomes the line instead of the stream's. A silent span is decoded again
+too, because Parakeet does not invent speech on silence the way Whisper does, the
+silence filter still runs on the result, and the whole-clip decode can pick up a quiet
+word the stream dropped. The cost is one extra local decode per piece, about 0.3 to
+0.8 s for a 15 second piece on its own and up to about 2 s while the stream is busy.
+If the decode fails (the sidecar is loading, gone, or returns an error), the stream's
+text stays as the line, the piece is not marked failed, and Groq is never asked. The
+server logs only the first such failure in each session. A session without glossary terms
+skips this step and uses the stream's text as before. The live text on the page still
+comes from the stream. Every line, streamed or not, then goes through the same term
+correction, which swaps a word for a course term when the two are within a small edit
+distance, so "paydex" becomes "Paydex" and a near miss such as "RAF" becomes "Raft".
+
+On the 23 September session, the piece from 30 to 45 s came back as "payback score"
+without vocabulary and "paydex score" with `Paydex,Kenan-Flagler`. The piece from 15 to
+30 s already said "paydex" in the whole-clip decode without vocabulary, although the
+stream had written "payback" there.
 
 **A crashed sidecar comes back.** If a sidecar exits when nobody asked it to, Scribe
 starts it again after 2 seconds, then 5, then 15, and every 15 seconds after that. The wait

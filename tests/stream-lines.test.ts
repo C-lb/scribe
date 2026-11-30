@@ -181,6 +181,15 @@ describe("StreamLines", () => {
       await expect(s.take(0, 20000, 5000)).resolves.toBe("hi");
     });
 
+    it("slack does not cover a restored session's first segment", async () => {
+      // Restored at 20 s; the browser's stream reopened 300 ms later. That
+      // 300 ms was never heard by anyone, so the chunk falls back.
+      const s = new StreamLines();
+      s.begin(20300);
+      s.apply(upd([w("hi", 20500, 20800)], 40000));
+      await expect(s.take(20000, 40000, 5000)).resolves.toBeNull();
+    });
+
     it("more than a second of leading slack falls back", async () => {
       const s = new StreamLines();
       s.begin(1500);

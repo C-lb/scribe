@@ -95,6 +95,10 @@ export interface EngineManager {
   /** Stops whichever sidecar is running and waits for it to exit. */
   stop(): Promise<void>;
   transcriber: SttRouter;
+  /** One chunk through the Parakeet sidecar's /transcribe, which honours
+   *  vocabulary where its stream does not. Rejects when Parakeet is not the
+   *  current engine. Never Groq. */
+  redecode(input: { audio: Buffer; vocabulary?: string[] }): Promise<string>;
 }
 
 /** Beside the sessions folder, not in it: the library code treats every
@@ -322,6 +326,10 @@ export function createEngine(deps: EngineDeps): EngineManager {
       await Promise.all([...sidecars.values()].map((s) => s.stop()));
     },
     transcriber,
+    redecode(input) {
+      if (chosen !== "parakeet") return Promise.reject(new Error(`re-decode needs Parakeet, not ${chosen}`));
+      return clients.parakeet.transcribe(input);
+    },
   };
 }
 

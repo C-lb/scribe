@@ -17,8 +17,8 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>;
 }
 
-/** Audio a span may start before the first stream began and still count as
- *  covered. The browser's first 100-300 ms go nowhere while the socket opens;
+/** Audio at the very start of the recording a span may begin before the
+ *  first stream did and still count as covered. The browser's first 100-300 ms go nowhere while the socket opens;
  *  without this chunk 0 of every recording would fall back. */
 const LEADING_SLACK_MS = 1000;
 
@@ -125,7 +125,9 @@ export class StreamLines {
     const segs = [...this.segments].sort((a, b) => a.from - b.from);
     if (segs.length === 0) return "wait";
     let cursor = startMs;
-    if (segs[0].from > cursor && segs[0].from - cursor <= LEADING_SLACK_MS) cursor = segs[0].from;
+    // Only at the start of the recording. A restored session's first stream
+    // also opens late, but what it missed was heard by no one.
+    if (segs[0].from > cursor && segs[0].from <= LEADING_SLACK_MS) cursor = segs[0].from;
     for (const seg of segs) {
       if (seg.from > cursor) break;
       if (seg.to > cursor) cursor = seg.to;

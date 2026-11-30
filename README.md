@@ -131,7 +131,7 @@ Only one local model runs at a time, because 8 GB can't hold both next to Chrome
 
 The sidecar's footprint grew about 4.3 MB a minute in the spike's hour-long replay, so the Parakeet sidecar restarts its stream after every 20 minutes of audio, carrying on from the current position. Parakeet decides whether to write capitals and punctuation when each stream begins, so a restart or a reconnect can switch the transcript between cased and lowercase stretches.
 
-The course term list does not bias the Parakeet stream: the bundled transcribe.cpp ignores vocabulary on its streaming API. Only chunks that fall back to a whole-chunk decode get the terms as vocabulary. The term correction still runs on every line.
+The bundled transcribe.cpp ignores vocabulary on its streaming API, so the stream itself never sees the course term list. When the recording's course has at least one term, Scribe therefore decodes each streamed chunk again on the sidecar's second model with the terms as vocabulary, and that text becomes the line. This costs one extra local decode per chunk, about 0.3 to 0.8 s for 15 s of audio, and up to about 2 s while the stream is busy. If that decode fails, the stream's text is kept and Groq is not used. The live text still comes from the stream, and the term correction still runs on every line. In a check on a real lecture, the stream wrote "payback score" where the lecturer said "Paydex score", and the re-decode with `Paydex` in the list fixed it.
 
 A sidecar that crashes is restarted after 2, 5 and then every 15 seconds; chunks in the gap take the fallback.
 
@@ -228,4 +228,4 @@ These have not been run against the real thing:
 - An hour-long live session. Only the spike's file replay ran for an hour, at real-time pace.
 - Whether the 20-minute stream restart actually brings memory back to its starting level. The spike measured the growth, not the restart.
 - The model download when it isn't already cached. It was cached throughout development.
-- Accuracy with a course glossary passed as vocabulary on fallback decodes. The stream itself ignores vocabulary (see "Local transcription"), and the spike's session had no glossary, so in it Parakeet was no more accurate than Whisper.
+- Accuracy with a course glossary across a whole lecture. Streamed chunks are decoded again with the terms (see "Local transcription"), but that was checked on two chunks of one lecture, not on a full session, and the spike's session had no glossary.
