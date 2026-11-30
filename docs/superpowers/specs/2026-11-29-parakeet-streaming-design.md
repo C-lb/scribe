@@ -108,6 +108,33 @@ If spike question 3 finds that committed words carry no times during the stream,
 
 Update `docs/ARCHITECTURE.md`, which currently describes Whisper on Groq as the main path, and the README's setup section with the build step.
 
+## Amendment, 29 Nov 2026: engine picker, memory readout and spike findings
+
+The spike (`2026-11-29-parakeet-spike-results.md`) found Parakeet fast enough but no more accurate than Whisper. Caleb then asked to choose between the two in the app, and to see how much memory transcription uses and whether the load is heavy. This section replaces the earlier parts of this spec where they conflict.
+
+**Parakeet sits beside Whisper instead of replacing it.** `stt/whisper_server.py` stays. Both sidecars listen on the same loopback port, and only one runs at a time, because 8 GB cannot hold both models next to Chrome.
+
+**The picker.** The app has a setting with three choices:
+
+- **Parakeet (live text):** the stream design in this spec.
+- **Whisper (chunk by chunk):** Scribe exactly as it worked before this work, with no live line.
+- **Groq (cloud):** no local model runs.
+
+The server saves the choice to `<sessionsDir>/../engine.json`, so it survives restarts. It defaults to Parakeet when the transcribe.cpp library is built and to Whisper otherwise. The choice is locked while a recording is live. When it changes, the server stops the running sidecar, waits for it to exit and starts the other one, and the new model takes a few seconds to load. Groq is offered only when a Groq key is set. `SCRIBE_STT=groq` still means nothing runs locally, so it forces the Groq choice and disables the other two. Each session records which engine it used in `session.json`.
+
+**The readout.** The recording bar shows the engine, its memory and the load, for example `Parakeet · 410 MB · Load: normal`.
+
+- **Memory** is the running sidecar's own `phys_footprint`, which it reports in `/health`. That figure includes Metal GPU buffers and matches the Memory column in Activity Monitor, whereas RSS undercounts it by more than half. It reads "–" on Groq.
+- **Load** combines macOS's memory pressure level (`sysctl kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical) with how far transcription has fallen behind. It reads **normal** when pressure is normal and transcription is under 5 s behind, **heavy** when pressure is at warning or transcription is more than 5 s behind, and **critical** when pressure is critical. Critical adds one line suggesting Groq for the next recording. On Parakeet, "behind" is the gap between audio received and the stream's commit horizon. On Whisper and Groq it is the age of the oldest chunk still waiting for a line.
+- The browser reads both from `GET /api/engine` every 5 s.
+
+**Spike findings folded in.**
+
+- `run()` raises `Busy` on a model that is streaming, so the lock described under Fallback route is replaced. The Parakeet sidecar loads a second model instance for `POST /transcribe`. It shares the memory-mapped weights, costs about 80 MB and decodes a 15 s chunk in about 0.4 s without slowing the stream.
+- The stream's footprint grows about 4.3 MB per minute, so the sidecar finishes the stream and opens a fresh one after every 20 minutes of audio. The new stream takes the current sample offset, so times stay on the recording's clock.
+- The model returns no word list. Words are built by joining committed sub-word tokens, which carry start and end times.
+- Tentative text is always empty for this model, so the live line shows committed text only.
+
 ## Calls I made that Caleb didn't
 
 - Parakeet replaces local Whisper outright rather than sitting beside it, because 8 GB can't hold both.
