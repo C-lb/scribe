@@ -243,3 +243,24 @@
 - [ ] **Step 1:** Rewrite the "journey of your voice" section and its diagram for the stream-first path with the chunk fallback. Update the settings table (`SCRIBE_LOCAL_MODEL` now Whisper only, `SCRIBE_PARAKEET_MODEL`, `SCRIBE_STREAM`) and describe the picker and the load readout. Add the build step to the README setup, and list what is still unverified: a real microphone, and an hour-long live session (as opposed to the spike's file replay).
 - [ ] **Step 2:** Run `npm test`. Expected: PASS (the module-graph test covers the new web module).
 - [ ] **Step 3:** Commit and push: `git commit -m "Document the Parakeet stream" && git push origin main`
+
+### Task 11: Re-decode stream lines with the glossary (Caleb, 30 Nov 2026)
+
+The native streaming API ignores `vocabulary`, so stream lines are never biased by the course glossary. Caleb chose to re-decode them.
+
+**Files:**
+- Modify: `src/server/session.ts` (`processChunk` / `transcribeChunk`), `src/server/stream-lines.ts` (leading-slack scope), `docs/ARCHITECTURE.md`, `README.md`
+- Test: `tests/session.test.ts`, `tests/stream-lines.test.ts`
+
+**Behaviour:**
+- Applies only when the session streams (`SessionDeps.stream` set) and the session's glossary has at least one term. Otherwise nothing changes.
+- When `take()` returns text (including `""`), the chunk audio is decoded once more through the local client (`POST /transcribe` with `vocabulary`, which runs on the sidecar's second model). That text, after `filterChunkText()` and `correct()`, becomes the line.
+- If the local decode throws or is unavailable, the stream text is the line. Never Groq on this path. A null `take()` still goes to `fallback()` as today.
+- The live line is unchanged (still from the stream).
+- Leading slack in `StreamLines` applies only when `startMs` is within the first 1000 ms of the recording, not to a restored session's first segment.
+
+- [ ] **Step 1: Failing tests:** `glossary session: stream text is replaced by the local re-decode`; `no glossary: stream text used, local not called`; `re-decode throws → stream text kept, line not failed, Groq not called`; `take() null with glossary → fallback() as before`; `stream-lines: slack does not cover a restored session's first segment`.
+- [ ] **Step 2:** Run them and see them FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** `npm test && npm run typecheck` PASS. Then one real check: a short Parakeet session with a glossary containing a term the stream gets wrong, and record before/after text.
+- [ ] **Step 5:** Commit: `git commit -m "Re-decode stream lines with the course glossary"`
