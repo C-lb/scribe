@@ -55,7 +55,7 @@ def footprint_mb() -> float:
     if _libproc.proc_pid_rusage(os.getpid(), 2, buf) != 0:  # RUSAGE_INFO_V2
         return 0.0
     # rusage_info_v2: uuid[16], then u64 fields; ri_phys_footprint is the 8th.
-    return round(int.from_bytes(buf.raw[72:80], "little") / 1e6, 1)
+    return round(int.from_bytes(buf.raw[72:80], "little") / 1048576, 1)
 
 
 def decode_wav(data: bytes) -> np.ndarray:
@@ -92,17 +92,28 @@ def transcribe(samples: np.ndarray, language: str | None, prompt: str | None) ->
     return (result.get("text") or "").strip()
 
 
-def watch_parent() -> None:
+def watch_parent(parent_pid: int | None) -> None:
     """Exit when the Scribe server that spawned us is gone. `tsx watch`
     restarts the server on every file change and does not always get to run
     its shutdown handlers first; without this, each restart would leave one
-    more idle Whisper process holding a port and a model in memory."""
+    more idle Whisper process holding a port and a model in memory. `uv run`
+    sits between us and Node, so Node passes its own pid; without one, fall
+    back to our parent."""
     parent = os.getppid()
     while True:
         time.sleep(2)
-        if os.getppid() != parent:
-            log("parent server gone; exiting")
-            os._exit(0)
+        if parent_pid is not None:
+            try:
+                os.kill(parent_pid, 0)
+                continue
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                continue
+        elif os.getppid() == parent:
+            continue
+        log("parent server gone; exiting")
+        os._exit(0)
 
 
 def warm_up() -> None:
@@ -143,6 +154,11 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path != "/transcribe":
             return self.send_json(404, {"error": "not found"})
+        # Any web page can reach 127.0.0.1. Scribe's server (Node's fetch)
+        # sends no Origin header; a browser always does.
+        if self.headers.get("Origin") is not None:
+            self.close_connection = True
+            return self.send_json(403, {"error": "browser requests are not accepted"})
         if not state["ready"]:
             return self.send_json(503, {"error": "model still loading", "detail": state["error"]})
 
@@ -184,10 +200,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--parent-pid", type=int)
     args = parser.parse_args()
     state["model"] = args.model
 
-    threading.Thread(target=watch_parent, daemon=True).start()
+    threading.Thread(target=watch_parent, args=(args.parent_pid,), daemon=True).start()
     threading.Thread(target=warm_up, daemon=True).start()
     server = make_server(args.port)
     log(f"listening on http://127.0.0.1:{args.port}")

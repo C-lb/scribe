@@ -9,6 +9,8 @@ import { EventBroker, type ScribeEvent } from "../src/server/events.js";
 
 interface SidecarConn {
   socket: WebSocket;
+  /** The handshake's Origin header, if the relay sent one. */
+  origin: string | undefined;
   config: Promise<Record<string, unknown>>;
   frames: Buffer[];
   texts: Record<string, unknown>[];
@@ -19,10 +21,11 @@ async function fakeSidecar(opts: { busyFirst?: boolean } = {}) {
   await new Promise<void>((r) => wss.once("listening", () => r()));
   const conns: SidecarConn[] = [];
   const waiters: Array<() => void> = [];
-  wss.on("connection", (socket) => {
+  wss.on("connection", (socket, req) => {
     let gotConfig!: (c: Record<string, unknown>) => void;
     const conn: SidecarConn = {
       socket,
+      origin: req.headers.origin,
       config: new Promise((r) => (gotConfig = r)),
       frames: [],
       texts: [],
@@ -182,6 +185,16 @@ describe("stream relay", () => {
     expect(lives.length).toBeGreaterThanOrEqual(1);
     expect(lives.length).toBeLessThanOrEqual(3);
     expect(lives.at(-1)).toMatchObject({ committed: "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9" });
+  });
+
+  it("connects to the sidecar with no Origin header (the sidecar refuses one)", async () => {
+    const { sidecar, browser } = await setup();
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 0 }));
+    const conn = await sidecar.nth(0);
+    await conn.config;
+    expect(conn.origin).toBeUndefined();
   });
 
   it("relay refuses upgrades when streaming() is false", async () => {

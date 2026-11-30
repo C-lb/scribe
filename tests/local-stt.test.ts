@@ -150,7 +150,7 @@ describe("createLocalSttSidecar", () => {
     return child;
   }
 
-  it("sidecar: whisper spawn is unchanged", () => {
+  it("sidecar: whisper spawn passes the pinned package and the parent pid", () => {
     const child = fakeChild();
     const spawn = vi.fn(() => child);
     const sidecar = createLocalSttSidecar(
@@ -166,6 +166,7 @@ describe("createLocalSttSidecar", () => {
     expect(args).toEqual([
       "run", "--quiet", "--with", "mlx-whisper==0.4.3", SIDECAR_SCRIPT,
       "--port", "4748", "--model", "mlx-community/whisper-tiny",
+      "--parent-pid", String(process.pid),
     ]);
     expect(sidecar.running()).toBe(true);
     sidecar.stop();

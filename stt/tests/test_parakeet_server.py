@@ -225,3 +225,28 @@ def test_failed_close_frees_the_stream_slot(start_server):
     time.sleep(0.2)  # let the handler run its cleanup
     with open_stream(server) as ws:
         assert feed(ws, noise(0.5))
+
+
+def test_stream_refuses_a_handshake_with_an_origin(server):
+    """Any web page can open ws://127.0.0.1:<port>/stream and hold the single
+    slot. Scribe's relay (Node's ws client) sends no Origin; a browser always
+    does, so one carrying it is refused."""
+    from websockets.exceptions import InvalidStatus
+
+    with pytest.raises(InvalidStatus) as refused:
+        with connect(f"ws://127.0.0.1:{server}/stream", open_timeout=5,
+                     origin="http://evil.example"):
+            pass
+    assert refused.value.response.status_code == 403
+    # The slot is still free for the relay.
+    with open_stream(server) as ws:
+        assert feed(ws, noise(0.5))
+
+
+def test_transcribe_refuses_a_request_with_an_origin(server):
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{server}/transcribe", data=wav_bytes(noise(0.5)),
+        headers={"Content-Type": "audio/wav", "Origin": "http://evil.example"}, method="POST")
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(request, timeout=5)
+    assert refused.value.code == 403

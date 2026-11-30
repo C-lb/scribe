@@ -83,7 +83,7 @@ def footprint_mb() -> float:
     if _libproc.proc_pid_rusage(os.getpid(), 2, buf) != 0:  # RUSAGE_INFO_V2
         return 0.0
     # rusage_info_v2: uuid[16], then u64 fields; ri_phys_footprint is the 8th.
-    return round(int.from_bytes(buf.raw[72:80], "little") / 1e6, 1)
+    return round(int.from_bytes(buf.raw[72:80], "little") / 1048576, 1)
 
 
 def decode_wav(data: bytes) -> np.ndarray:
@@ -186,7 +186,22 @@ class RealEngine:
 
         # The native library logs every Metal buffer resize at info level, a
         # few hundred lines a minute that Node would echo; keep warn and error.
-        tc.set_log_callback(lambda level, msg: level in (2, 3) and log(f"native: {msg.strip()}"))
+        # The streaming API ignores vocabulary and warns so on every stream
+        # it opens, which is every reconnect and every 20-minute restart.
+        # Once per sidecar says it; the terms still reach /transcribe.
+        said_once: set[str] = set()
+
+        def native_log(level: int, msg: str) -> None:
+            if level not in (2, 3):
+                return
+            text = msg.strip()
+            if "not applied on the streaming API" in text:
+                if "vocabulary" in said_once:
+                    return
+                said_once.add("vocabulary")
+            log(f"native: {text}")
+
+        tc.set_log_callback(native_log)
         path = resolve_model(self.repo, self.filename, self.revision)
         self.model = tc.Model(path)
         # run() raises Busy on a model whose stream is live, so chunk decodes
@@ -460,9 +475,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def refuse_browser(self) -> bool:
+        """Any web page can reach 127.0.0.1. Scribe's server (Node's ws client
+        and fetch) sends no Origin header; a browser always does. Refusing one
+        stops a page from holding the single stream slot or decoding on us."""
+        if self.headers.get("Origin") is None:
+            return False
+        self.close_connection = True
+        self.send_json(403, {"error": "browser requests are not accepted"})
+        return True
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path == "/stream" and self.headers.get("Upgrade", "").lower() == "websocket":
+            if self.refuse_browser():
+                return
             self.close_connection = True
             return serve_stream(self)
         if path != "/health":
@@ -478,6 +505,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         if url.path != "/transcribe":
             return self.send_json(404, {"error": "not found"})
+        if self.refuse_browser():
+            return
         if not state["ready"]:
             return self.send_json(503, {"error": "model still loading", "detail": state["error"]})
         query = parse_qs(url.query)

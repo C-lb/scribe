@@ -158,6 +158,8 @@ function commandFor(kind: LocalKind, config: SidecarConfig): string[] {
       "run", "--quiet", "--with", MLX_WHISPER, SIDECAR_SCRIPT,
       "--port", String(config.localSttPort),
       "--model", config.whisperModel,
+      // As for Parakeet below: uv sits between us and Python.
+      "--parent-pid", String(process.pid),
     ];
   }
   return [

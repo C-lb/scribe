@@ -92,3 +92,54 @@ def test_health_answers_while_a_transcription_is_in_progress(monkeypatch):
         poster.join(15)
         server.shutdown()
         server.server_close()
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_exits_when_the_parent_pid_is_gone():
+    """`uv run` sits between Node and Python, so getppid() watches uv. Node
+    passes its own pid; when that pid is gone the sidecar exits."""
+    parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    proc = subprocess.Popen([sys.executable, str(SERVER), "--port", str(_free_port()),
+                             "--parent-pid", str(parent.pid)], stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.5)
+        assert proc.poll() is None
+        parent.kill()
+        parent.wait()
+        assert proc.wait(timeout=10) == 0
+    finally:
+        parent.kill()
+        proc.kill()
+        proc.wait()
+
+
+def test_transcribe_refuses_a_request_with_an_origin(monkeypatch):
+    """A web page can POST to 127.0.0.1; Scribe's server (Node fetch) sends no
+    Origin, a browser always does."""
+    import threading
+
+    sys.path.insert(0, str(SERVER.parent))
+    import whisper_server
+
+    monkeypatch.setattr(whisper_server, "transcribe", lambda *a: "text")
+    monkeypatch.setitem(whisper_server.state, "ready", True)
+    server = whisper_server.make_server(0)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/transcribe", data=b"x",
+            headers={"Content-Type": "audio/wav", "Origin": "http://evil.example"}, method="POST")
+        try:
+            urllib.request.urlopen(request, timeout=5)
+            raise AssertionError("a request with an Origin was accepted")
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
