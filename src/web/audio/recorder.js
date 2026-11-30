@@ -26,6 +26,11 @@ const WATCHDOG_INTERVAL_MS = 500;
 /**
  * @param onChunk    called per chunk; the chunk carries `level` and `silent`
  *                   so the caller can decide not to upload it.
+ * @param onSamples  called with every batch of 16 kHz samples as it arrives,
+ *                   as (samples, offset). `offset` is the position of
+ *                   samples[0] counted from the start of the recording: the
+ *                   same clock the chunks' startMs/endMs come from, so live
+ *                   stream times and chunk times agree. Feeds the live stream.
  * @param onLevel    called ~10x/second with the current input RMS, for a meter.
  * @param onDeviceLost   called when audio frames genuinely stop arriving. The
  *                   recorder does NOT stop itself, because a lecture that keeps
@@ -42,6 +47,7 @@ const WATCHDOG_INTERVAL_MS = 500;
 export function createRecorder({
   chunkSeconds = 20,
   onChunk,
+  onSamples,
   onLevel,
   onDeviceLost,
   onDeviceBack,
@@ -56,6 +62,9 @@ export function createRecorder({
   let buffer = new Float32Array(0);
   let index = 0;
   let emittedSamples = 0;
+  /** Every sample ever appended to the buffer. Equals emittedSamples plus
+   *  buffer.length at all times, which is why it shares the chunks' clock. */
+  let receivedSamples = 0;
   let downsampler = null;
   let lastLevelAt = 0;
   let deviceLost = false;
@@ -256,7 +265,10 @@ export function createRecorder({
         // Metered before the downsampler so a broken resample cannot make the
         // meter read silent, which would send the user hunting the wrong fault.
         reportLevel(event.data);
-        append(downsampler.push(event.data));
+        const samples = downsampler.push(event.data);
+        safely(onSamples, samples, receivedSamples);
+        receivedSamples += samples.length;
+        append(samples);
         drainChunks();
       } catch (error) {
         console.error("[scribe] failed to handle worklet message", error);

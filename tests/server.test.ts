@@ -38,6 +38,13 @@ describe("HTTP API", () => {
     server.close();
   });
 
+  it("says streaming is off when the session has no live stream", async () => {
+    const { base, server } = await app();
+    const body = await (await fetch(`${base}/api/sessions`, { method: "POST" })).json();
+    expect(body.streaming).toBe(false);
+    server.close();
+  });
+
   it("accepts a chunk and answers immediately with 202", async () => {
     const { base, server } = await app();
     const { id } = await (await fetch(`${base}/api/sessions`, { method: "POST" })).json();
@@ -426,7 +433,7 @@ describe("same-origin gate on state-changing routes", () => {
 });
 
 describe("engine routes", () => {
-  async function appWithEngine(stopMs = 0) {
+  async function appWithEngine(stopMs = 0, { streams = false } = {}) {
     const dir = await mkdtemp(path.join(tmpdir(), "scribe-engine-"));
     const config = loadConfig({
       GROQ_API_KEY: "gsk_test",
@@ -458,6 +465,9 @@ describe("engine routes", () => {
       }),
       final: vi.fn().mockResolvedValue("# Notes"),
       engine: () => engine.current(),
+      // Off by default: a session with a stream holds each chunk up to 5 s
+      // waiting for it, which the other engine tests have no use for.
+      ...(streams ? { streaming: () => engine.streaming() } : {}),
     };
     const server = createApp(config, deps, [], { engine, sessions }).listen(0);
     const port = (server.address() as { port: number }).port;
@@ -497,6 +507,17 @@ describe("engine routes", () => {
     const res = await put(base, "whisper");
     expect(res.status).toBe(409);
     expect((await (await fetch(`${base}/api/engine`)).json()).current).toBe("parakeet");
+    server.close();
+  });
+
+  it("POST /api/sessions says whether this recording streams, from engine.streaming()", async () => {
+    const { base, server } = await appWithEngine(0, { streams: true });
+    const live = await (await fetch(`${base}/api/sessions`, { method: "POST" })).json();
+    expect(live.streaming).toBe(true);
+    await fetch(`${base}/api/sessions/${live.id}/stop`, { method: "POST" });
+    expect((await put(base, "whisper")).status).toBe(200);
+    const off = await (await fetch(`${base}/api/sessions`, { method: "POST" })).json();
+    expect(off.streaming).toBe(false);
     server.close();
   });
 

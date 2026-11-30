@@ -1,4 +1,5 @@
 import { createRecorder } from "./audio/recorder.js";
+import { streamerFor } from "./stream.js";
 import { createUploader } from "./upload.js";
 import { createExportControls, createTranscriptExportControls } from "./summary-export.js";
 import { createHistory } from "./history.js";
@@ -205,6 +206,8 @@ function setMeterState(state) {
 
 let recorder = null;
 let uploader = null;
+// The Parakeet live stream, or a no-op when this recording does not stream.
+let streamer = null;
 let events = null;
 let sessionId = null;
 let startedAt = null;
@@ -243,6 +246,9 @@ const liveSource = {
   // which reflects SCRIBE_KEEP_AUDIO at the moment the session started, not
   // whatever chunk files happen to exist on disk yet.
   hasAudio: false,
+  // The stream's words not yet cut into a line: { committed, tentative }, or
+  // null. Only ever the pending tail, so it is replaced, never appended to.
+  live: null,
   get sessionId() {
     return sessionId;
   },
@@ -528,6 +534,43 @@ function renderTranscript(lines) {
   for (const line of lines) appendLine(line);
 }
 
+/**
+ * The live line: what Parakeet has heard since the last finished line, shown
+ * under it until the next chunk's line takes those words over.
+ *
+ * The server's `committed` is only that pending tail (it shrinks when a line
+ * takes its words), so each event replaces the text outright. Empty, the row
+ * goes away rather than leaving a blank gap under the transcript.
+ */
+let liveEl = null;
+function renderLive(live) {
+  const committed = live?.committed ?? "";
+  const tentative = live?.tentative ?? "";
+  if (!committed && !tentative) {
+    liveEl?.remove();
+    return;
+  }
+  if (!liveEl) {
+    liveEl = document.createElement("p");
+    liveEl.className = "line line--live";
+    liveEl.setAttribute("aria-live", "off");
+    const stamp = document.createElement("span");
+    stamp.className = "line__time";
+    stamp.textContent = "Live";
+    const committedEl = document.createElement("span");
+    committedEl.className = "line__committed";
+    const tentativeEl = document.createElement("span");
+    tentativeEl.className = "line__tentative";
+    liveEl.append(stamp, committedEl, tentativeEl);
+  }
+  const [, committedEl, tentativeEl] = liveEl.children;
+  committedEl.textContent = committed;
+  tentativeEl.textContent = committed && tentative ? ` ${tentative}` : tentative;
+  // Always the last row, so it sits under the newest finished line.
+  if (transcriptEl.lastElementChild !== liveEl) transcriptEl.append(liveEl);
+  if (pinnedToLive) transcriptEl.scrollTop = transcriptEl.scrollHeight;
+}
+
 function renderSummary(summary) {
   const sections = [
     ["Topics", summary.topics],
@@ -613,6 +656,7 @@ function render(mode, source) {
   jumpButton.hidden = true;
 
   renderTranscript(source.lines);
+  renderLive(mode === "live" ? source.live : null);
   if (!pinnedToLive) transcriptEl.scrollTop = 0;
 
   renderSummaryPane(mode, source.summary);
@@ -696,6 +740,7 @@ async function start() {
   // so anything already holding this array keeps holding the live one.
   liveSource.lines.length = 0;
   liveSource.flags.length = 0;
+  liveSource.live = null;
   recording = true;
   started = true;
   updateCourseReason();
@@ -746,10 +791,23 @@ async function start() {
       const event = JSON.parse(message.data);
       if (event.type === "transcript") {
         liveSource.lines.push(event.line);
+        // The new line has taken some of the live words. Rather than guess
+        // which, the live row goes until the next `live` event (the next
+        // sidecar reply, well under a second later), so nothing shows twice.
+        liveSource.live = null;
         if (viewMode === "live") {
+          renderLive(null);
           appendLine(event.line);
           transcriptControls.refresh();
         }
+      }
+      if (event.type === "live") {
+        liveSource.live = { committed: event.committed ?? "", tentative: event.tentative ?? "" };
+        if (viewMode === "live") renderLive(liveSource.live);
+      }
+      if (event.type === "final") {
+        liveSource.live = null;
+        if (viewMode === "live") renderLive(null);
       }
       if (event.type === "summary") {
         liveSource.summary = { kind: "running", summary: event.summary };
@@ -784,8 +842,13 @@ async function start() {
     },
   });
 
+  // Only when the server said this recording streams (Parakeet, with
+  // SCRIBE_STREAM on). Otherwise no socket is opened at all.
+  streamer = streamerFor(session);
+
   recorder = createRecorder({
     onChunk: handleChunk,
+    onSamples: (samples, offset) => streamer.push(samples, offset),
     onLevel: setMeter,
     onDeviceLost: handleDeviceLost,
     onDeviceBack: handleDeviceBack,
@@ -989,6 +1052,9 @@ async function stop() {
 
   clearInterval(timerHandle);
   await recorder.stop();
+  // After the recorder's last samples, before /stop: the server waits on the
+  // stream's final words while it finishes the session.
+  streamer.close();
   await uploader.drain();
 
   setStatus("Writing the summary…");
@@ -1015,6 +1081,8 @@ async function stop() {
   transcriptControls.refresh();
 
   events.close();
+  liveSource.live = null;
+  if (viewMode === "live") renderLive(null);
   meterEl.hidden = true;
   reconnectButton.hidden = true;
   setMeterState(null);
@@ -1080,6 +1148,11 @@ recordButton.addEventListener("click", () => {
     // failed, ...) must flip both back rather than leaving the export
     // controls stuck reading "recording", or later "failed", for a session
     // that never actually began.
+    if (wasStarting) {
+      // A start that got as far as the stream must not leave it open.
+      streamer?.close();
+      streamer = null;
+    }
     if (wasStarting && (recording || started)) {
       recording = false;
       started = false;

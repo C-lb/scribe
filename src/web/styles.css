@@ -333,6 +333,16 @@ body{
   color:var(--warn);
 }
 
+/* The live line: words Parakeet has heard but no chunk has taken yet. It is a
+   draft, so it steps back to the secondary ink, the same quiet tier as a
+   failed line but upright, and its stamp reads "Live" in the time column so
+   the text stays aligned with the finished lines above it. Tentative words
+   (none yet with this model) go one step lighter. No animation of its own:
+   it changes the way the rest of the transcript does, by plain replacement. */
+.line--live{ color:var(--ink-2); }
+.line--live .line__time{ white-space:nowrap; }
+.line__tentative{ color:var(--ink-3); }
+
 /* A hand correction is a fix to the record, not a new fact -- so it carries
    no colour of its own, only a quieter timestamp. The title attribute (set
    in app.js) is what actually names it "Corrected by hand" on hover. */

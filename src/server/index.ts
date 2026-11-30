@@ -107,7 +107,17 @@ export function createApp(
       // then matches the one the drawer gives the same session afterwards.
       // hasAudio reflects config.keepAudio rather than a disk check: no chunk
       // has been written yet, but whether one ever will is already decided.
-      res.json({ id: session.id, title: defaultTitle(session.id), hasAudio: config.keepAudio });
+      // streaming tells the page whether to open the audio WebSocket at all.
+      // It needs both halves the relay checks on upgrade: this session was
+      // built with a stream, and the engine streams right now.
+      const streaming =
+        session.stream !== undefined && (options.engine ? options.engine.streaming() : true);
+      res.json({
+        id: session.id,
+        title: defaultTitle(session.id),
+        hasAudio: config.keepAudio,
+        streaming,
+      });
     } catch (error) {
       console.error("[scribe] failed to create session:", error);
       res.status(500).json({ error: "internal error" });
