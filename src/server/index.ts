@@ -11,6 +11,7 @@ import { createAudioRouter } from "./audio-routes.js";
 import { sameOriginOnly } from "./same-origin.js";
 import { snapshotLibrary, defaultTitle, readLibrary, writeLibrary, setEntry } from "./library.js";
 import { exportSessionQuietly } from "./obsidian.js";
+import { attachStreamRelay, type StreamRelay } from "./stream-relay.js";
 
 // __dirname does not exist in ES modules.
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -30,6 +31,10 @@ export interface AppOptions {
    *  engine's lock) needs to see the same sessions. Restored sessions are
    *  added to it. */
   sessions?: Map<string, Session>;
+  /** Flushes the session's Parakeet stream (the relay's finish()), awaited
+   *  before Session.stop() so the stream's last words reach StreamLines
+   *  while the final chunk's take() is still waiting for them. */
+  finishStream?: (sessionId: string) => Promise<void>;
 }
 
 export function createApp(
@@ -178,6 +183,9 @@ export function createApp(
     const session = sessions.get(req.params.id);
     if (!session) return res.status(404).json({ error: "unknown session" });
     try {
+      // Bounded by the relay's own timeout, and it never rejects; a session
+      // with no stream resolves at once.
+      await options.finishStream?.(session.id);
       const markdown = await session.stop();
       // After stop(), so summary.md, transcript.md and meta.json are all on
       // disk and the note is complete. Quietly: a vault on an unmounted disk
@@ -270,10 +278,16 @@ if (process.argv[1] && import.meta.url.endsWith(path.basename(process.argv[1])))
     sessionsLive: () => [...sessions.values()].some((s) => s.isRecording),
   });
   engine.start();
+  // Attached once the HTTP server exists, below; the stop route reaches it
+  // through this variable.
+  let relay: StreamRelay | null = null;
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => {
       // Wait for the sidecar to exit so nothing is left holding the port.
-      void engine.stop().finally(() => process.exit(0));
+      void Promise.resolve(relay?.close())
+        .catch(() => {})
+        .then(() => engine.stop())
+        .finally(() => process.exit(0));
     });
   }
   const summariser = createSummariser(config);
@@ -320,7 +334,9 @@ if (process.argv[1] && import.meta.url.endsWith(path.basename(process.argv[1])))
     // that asks the OS to open a folder. Express's default binds every
     // interface, which on a café network hands all of that to whoever else is
     // on the wifi. Nothing here is meant to leave the machine.
-    createApp(config, deps, restoredSessions, { engine, sessions }).listen(config.port, "127.0.0.1", async () => {
+    const finishStream = (id: string) => relay?.finish(id) ?? Promise.resolve();
+    const server = createApp(config, deps, restoredSessions, { engine, sessions, finishStream });
+    const httpServer = server.listen(config.port, "127.0.0.1", async () => {
       console.log(`[scribe] listening on http://localhost:${config.port}`);
       // Informational only: the per-chunk decision lives in stt.ts.
       const current = engine.current();
@@ -340,5 +356,9 @@ if (process.argv[1] && import.meta.url.endsWith(path.basename(process.argv[1])))
         );
       }
     });
+    // The Parakeet stream: browser audio in over a WebSocket, relayed to the
+    // sidecar, its words into each session's StreamLines. Refuses upgrades
+    // (404) whenever the engine is not streaming.
+    relay = attachStreamRelay(httpServer, { sessions, config, streaming: () => engine.streaming() });
   })();
 }

@@ -1,0 +1,313 @@
+import { describe, it, expect, afterEach } from "vitest";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { WebSocket, WebSocketServer, type RawData } from "ws";
+import { attachStreamRelay, type RelaySession, type StreamRelay } from "../src/server/stream-relay.js";
+import { StreamLines } from "../src/server/stream-lines.js";
+import { EventBroker, type ScribeEvent } from "../src/server/events.js";
+
+interface SidecarConn {
+  socket: WebSocket;
+  config: Promise<Record<string, unknown>>;
+  frames: Buffer[];
+  texts: Record<string, unknown>[];
+}
+
+async function fakeSidecar() {
+  const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await new Promise<void>((r) => wss.once("listening", () => r()));
+  const conns: SidecarConn[] = [];
+  const waiters: Array<() => void> = [];
+  wss.on("connection", (socket) => {
+    let gotConfig!: (c: Record<string, unknown>) => void;
+    const conn: SidecarConn = {
+      socket,
+      config: new Promise((r) => (gotConfig = r)),
+      frames: [],
+      texts: [],
+    };
+    let first = true;
+    socket.on("message", (data: RawData, isBinary: boolean) => {
+      if (isBinary) conn.frames.push(Buffer.from(data as Buffer));
+      else {
+        const msg = JSON.parse(String(data));
+        if (first) gotConfig(msg);
+        else conn.texts.push(msg);
+        first = false;
+      }
+    });
+    conns.push(conn);
+    waiters.splice(0).forEach((w) => w());
+  });
+  const port = (wss.address() as AddressInfo).port;
+  return {
+    url: `ws://127.0.0.1:${port}/stream`,
+    conns,
+    async nth(n: number): Promise<SidecarConn> {
+      while (conns.length <= n) await new Promise<void>((r) => waiters.push(r));
+      return conns[n];
+    },
+    close: () => new Promise<void>((r) => {
+      for (const c of wss.clients) c.terminate();
+      wss.close(() => r());
+    }),
+  };
+}
+
+function fakeSession(): RelaySession & { stream: StreamLines; published: ScribeEvent[] } {
+  const events = new EventBroker();
+  const published: ScribeEvent[] = [];
+  events.subscribe((e) => published.push(e));
+  return { stream: new StreamLines(), events, vocabulary: ["RAF", "Olkaria"], isRecording: true, published };
+}
+
+async function waitFor(check: () => boolean, ms = 2000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > until) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+});
+
+async function setup(opts: { streaming?: () => boolean; created?: WebSocket[]; finishTimeoutMs?: number } = {}) {
+  const sidecar = await fakeSidecar();
+  const sessions = new Map<string, RelaySession>();
+  const session = fakeSession();
+  sessions.set("s1", session);
+  const server = http.createServer();
+  const relay: StreamRelay = attachStreamRelay(server, {
+    sessions,
+    config: { localSttWsUrl: sidecar.url },
+    streaming: opts.streaming ?? (() => true),
+    finishTimeoutMs: opts.finishTimeoutMs,
+    connectSidecar: opts.created
+      ? (url) => {
+          const ws = new WebSocket(url);
+          opts.created!.push(ws);
+          return ws;
+        }
+      : undefined,
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as AddressInfo).port;
+  const origin = `http://127.0.0.1:${port}`;
+  cleanups.push(() => sidecar.close());
+  cleanups.push(() => new Promise<void>((r) => server.close(() => r())));
+  cleanups.push(() => relay.close());
+  const browser = (id = "s1", headers: Record<string, string> = { Origin: origin }) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${id}/stream`, { headers });
+    ws.on("error", () => {}); // a refused upgrade errors on cleanup's terminate()
+    cleanups.push(() => ws.terminate());
+    return ws;
+  };
+  return { sidecar, session, sessions, relay, browser, origin };
+}
+
+const opened = (ws: WebSocket) =>
+  new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+const refused = (ws: WebSocket) =>
+  new Promise<number>((resolve) => {
+    ws.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+    ws.once("open", () => resolve(101));
+  });
+const closed = (ws: WebSocket) => new Promise<number>((r) => ws.once("close", (code) => r(code)));
+
+const update = (words: Array<[string, number, number]>, through: number, tentative = "") => ({
+  committedWords: words.map(([text, startMs, endMs]) => ({ text, startMs, endMs })),
+  committedThroughMs: through,
+  tentative,
+});
+
+describe("stream relay", () => {
+  it("relay forwards frames and applies updates to the session's StreamLines", async () => {
+    const { sidecar, session, browser } = await setup();
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 16000 }));
+    const conn = await sidecar.nth(0);
+    expect(await conn.config).toEqual({ sessionId: "s1", startSample: 16000, vocabulary: ["RAF", "Olkaria"] });
+
+    const pcm = Buffer.from(new Float32Array([0.1, -0.2, 0.3]).buffer);
+    ws.send(pcm);
+    await waitFor(() => conn.frames.length === 1);
+    expect(conn.frames[0].equals(pcm)).toBe(true);
+
+    conn.socket.send(JSON.stringify(update([["hello", 1000, 1300], ["world", 1300, 1600]], 1600, "and the")));
+    await waitFor(() => session.stream.live.committed === "hello world");
+    expect(session.stream.live.tentative).toBe("and the");
+    await waitFor(() => session.published.some((e) => e.type === "live"));
+    expect(session.published.filter((e) => e.type === "live").at(-1)).toEqual({
+      type: "live",
+      committed: "hello world",
+      tentative: "and the",
+    });
+  });
+
+  it("throttles live events to one per 250 ms and sends a trailing one", async () => {
+    const { sidecar, session, browser } = await setup();
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 0 }));
+    const conn = await sidecar.nth(0);
+    await conn.config;
+    for (let i = 0; i < 10; i++) {
+      conn.socket.send(JSON.stringify(update([[`w${i}`, i * 100, i * 100 + 50]], i * 100 + 50)));
+    }
+    await waitFor(() => session.stream.live.committed.endsWith("w9"));
+    await new Promise((r) => setTimeout(r, 400));
+    const lives = session.published.filter((e) => e.type === "live");
+    expect(lives.length).toBeGreaterThanOrEqual(1);
+    expect(lives.length).toBeLessThanOrEqual(3);
+    expect(lives.at(-1)).toMatchObject({ committed: "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9" });
+  });
+
+  it("relay refuses upgrades when streaming() is false", async () => {
+    const { browser } = await setup({ streaming: () => false });
+    expect(await refused(browser())).toBe(404);
+  });
+
+  it("refuses an unknown session and a session with no stream", async () => {
+    const { browser, sessions } = await setup();
+    expect(await refused(browser("nope"))).toBe(404);
+    sessions.set("plain", { ...fakeSession(), stream: undefined } as RelaySession);
+    expect(await refused(browser("plain"))).toBe(404);
+  });
+
+  it("refuses a foreign origin", async () => {
+    const { browser, origin } = await setup();
+    expect(await refused(browser("s1", { Origin: "http://evil.example" }))).toBe(403);
+    expect(await refused(browser("s1", { Origin: origin, "Sec-Fetch-Site": "cross-site" }))).toBe(403);
+  });
+
+  it("closes 1008 when a binary frame comes before the start message", async () => {
+    const { browser } = await setup();
+    const ws = browser();
+    await opened(ws);
+    const code = closed(ws);
+    ws.send(Buffer.alloc(8));
+    expect(await code).toBe(1008);
+  });
+
+  it("relay resets StreamLines when the sidecar closes", async () => {
+    const { sidecar, session, browser } = await setup();
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 0 }));
+    const conn = await sidecar.nth(0);
+    await conn.config;
+    conn.socket.send(JSON.stringify(update([["one", 0, 500]], 500)));
+    await waitFor(() => session.stream.live.committed === "one");
+    // Pending until the horizon passes 10 s; a reset gives it null.
+    const pending = session.stream.take(0, 10_000, 5000);
+    const browserClosed = closed(ws);
+    conn.socket.close(1011, "boom");
+    expect(await pending).toBeNull();
+    expect(await browserClosed).toBe(1011);
+  });
+
+  it("finish lands the final words before closing and leaves the horizon standing", async () => {
+    const { sidecar, session, browser } = await setup();
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 0 }));
+    const conn = await sidecar.nth(0);
+    await conn.config;
+    const take = session.stream.take(0, 2000, 5000);
+    const browserClosed = closed(ws);
+    ws.send(JSON.stringify({ type: "finish" }));
+    await waitFor(() => conn.texts.some((t) => t.type === "finish"));
+    conn.socket.send(JSON.stringify({ ...update([["tail", 1500, 1900]], 2000), final: true }));
+    conn.socket.close(1000, "finished");
+    expect(await take).toBe("tail");
+    expect(await browserClosed).toBe(1000);
+    // The horizon survives the close: a take reaching it resolves at once
+    // ("" for this empty span) instead of timing out into null.
+    expect(await session.stream.take(2000, 2000, 50)).toBe("");
+  });
+
+  it("relay.finish() finishes the session's stream (the stop route uses it)", async () => {
+    const { sidecar, session, browser, relay } = await setup();
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 0 }));
+    const conn = await sidecar.nth(0);
+    await conn.config;
+    const done = relay.finish("s1");
+    await waitFor(() => conn.texts.some((t) => t.type === "finish"));
+    conn.socket.send(JSON.stringify({ ...update([["end", 100, 400]], 800), final: true }));
+    await done;
+    expect(session.stream.live.committed).toBe("end");
+    await relay.finish("unknown"); // no stream: resolves at once
+  });
+
+  it("gives up on a finish that never gets its final reply, and resets", async () => {
+    const { sidecar, session, browser, relay } = await setup({ finishTimeoutMs: 100 });
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 0 }));
+    const conn = await sidecar.nth(0);
+    await conn.config;
+    const pending = session.stream.take(0, 10_000, 5000);
+    await relay.finish("s1");
+    expect(await pending).toBeNull();
+  });
+
+  it("buffers frames sent before the sidecar is open, then forwards them in order", async () => {
+    const { sidecar, browser } = await setup();
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 0 }));
+    const a = Buffer.from(new Float32Array([1]).buffer);
+    const b = Buffer.from(new Float32Array([2]).buffer);
+    ws.send(a);
+    ws.send(b);
+    const conn = await sidecar.nth(0);
+    await waitFor(() => conn.frames.length === 2);
+    expect(conn.frames[0].equals(a) && conn.frames[1].equals(b)).toBe(true);
+  });
+
+  it("reconnect carries the new startSample through to the sidecar", async () => {
+    const { sidecar, browser } = await setup();
+    const first = browser();
+    await opened(first);
+    first.send(JSON.stringify({ startSample: 0 }));
+    await (await sidecar.nth(0)).config;
+    const firstClosed = closed(first);
+
+    const second = browser();
+    await opened(second);
+    second.send(JSON.stringify({ startSample: 480_000 }));
+    expect(await firstClosed).toBe(4000);
+    const conn = await sidecar.nth(1);
+    expect((await conn.config).startSample).toBe(480_000);
+  });
+
+  it("updates from a closed stream are ignored after a reconnect", async () => {
+    const created: WebSocket[] = [];
+    const { sidecar, session, browser } = await setup({ created });
+    const first = browser();
+    await opened(first);
+    first.send(JSON.stringify({ startSample: 0 }));
+    await (await sidecar.nth(0)).config;
+
+    const second = browser();
+    await opened(second);
+    second.send(JSON.stringify({ startSample: 32_000 }));
+    const conn = await sidecar.nth(1);
+    await conn.config;
+
+    // A message the old sidecar socket had in flight when it was superseded.
+    created[0].emit("message", Buffer.from(JSON.stringify(update([["stale", 100, 200]], 200))), false);
+    conn.socket.send(JSON.stringify(update([["fresh", 2000, 2300]], 2300)));
+    await waitFor(() => session.stream.live.committed.includes("fresh"));
+    expect(session.stream.live.committed).toBe("fresh");
+  });
+});

@@ -83,6 +83,12 @@ export class Session {
     return this.recording;
   }
 
+  /** The course terms, as the stream relay hands them to the sidecar. The
+   *  same list correct() and the chunk fallback use. */
+  get vocabulary(): string[] {
+    return [...this.terms];
+  }
+
   private constructor(
     readonly id: string,
     readonly dir: string,

@@ -14,11 +14,17 @@ export type ScribeEvent =
       estimatedCostUsd: number;
     }
   | { type: "final"; markdown: string }
-  | { type: "flag"; flag: TranscriptFlag };
+  | { type: "flag"; flag: TranscriptFlag }
+  /** The stream's text not yet cut into a line, plus its unsettled guess.
+   *  Throttled by the relay to at most one every 250 ms. */
+  | { type: "live"; committed: string; tentative: string };
 
 export class EventBroker {
   private listeners = new Set<(event: ScribeEvent) => void>();
   private history: ScribeEvent[] = [];
+  /** live events arrive several times a second for the whole lecture and
+   *  each one supersedes the last, so only the newest is kept for replay. */
+  private latestLive: ScribeEvent | null = null;
 
   subscribe(listener: (event: ScribeEvent) => void): () => void {
     this.listeners.add(listener);
@@ -26,7 +32,8 @@ export class EventBroker {
   }
 
   publish(event: ScribeEvent): void {
-    this.history.push(event);
+    if (event.type === "live") this.latestLive = event;
+    else this.history.push(event);
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -38,7 +45,8 @@ export class EventBroker {
   }
 
   replay(listener: (event: ScribeEvent) => void): void {
-    for (const event of this.history) {
+    const events = this.latestLive ? [...this.history, this.latestLive] : this.history;
+    for (const event of events) {
       try {
         listener(event);
       } catch (error) {

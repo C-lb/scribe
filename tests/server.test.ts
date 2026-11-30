@@ -544,3 +544,33 @@ describe("engine routes", () => {
     server.close();
   });
 });
+
+describe("stop route and the stream", () => {
+  it("finishes the session's stream before stopping it", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "scribe-http-"));
+    const config = loadConfig({
+      GROQ_API_KEY: "gsk_test",
+      ANTHROPIC_API_KEY: "sk-ant-test",
+      SCRIBE_SESSIONS_DIR: dir,
+    } as NodeJS.ProcessEnv);
+    const order: string[] = [];
+    const deps = {
+      transcribe: vi.fn().mockResolvedValue("hello world"),
+      running: vi.fn(),
+      final: vi.fn(async () => {
+        order.push("final");
+        return "# Notes";
+      }),
+    };
+    const finishStream = vi.fn(async (id: string) => {
+      order.push(`finish ${id}`);
+    });
+    const server = createApp(config, deps, [], { finishStream }).listen(0);
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const { id } = await (await fetch(`${base}/api/sessions`, { method: "POST" })).json();
+    const res = await fetch(`${base}/api/sessions/${id}/stop`, { method: "POST" });
+    expect(res.status).toBe(200);
+    expect(order).toEqual([`finish ${id}`, "final"]);
+    server.close();
+  });
+});

@@ -1,3 +1,4 @@
+import type { IncomingHttpHeaders } from "node:http";
 import type { RequestHandler } from "express";
 
 /**
@@ -27,22 +28,30 @@ export function sameOriginOnly(): RequestHandler {
     // Reads cannot change anything, and blocking them would break the static
     // page and the audio element for no gain.
     if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
-
-    const site = req.get("Sec-Fetch-Site");
-    if (site) {
-      // "none" is a user-initiated navigation (typing the URL, a bookmark).
-      if (site === "same-origin" || site === "none") return next();
-      return res.status(403).json({ error: "cross-site request refused" });
-    }
-
-    const origin = req.get("Origin");
-    if (!origin) return next();
-
-    try {
-      if (new URL(origin).host === req.headers.host) return next();
-    } catch {
-      // An unparseable Origin is not a same-origin one.
-    }
+    if (isSameOrigin(req.headers)) return next();
     return res.status(403).json({ error: "cross-site request refused" });
   };
+}
+
+/**
+ * The rule itself, on raw headers, so the WebSocket upgrade (which never
+ * passes through Express middleware) can apply exactly the same one.
+ */
+export function isSameOrigin(headers: IncomingHttpHeaders): boolean {
+  const site = header(headers["sec-fetch-site"]);
+  // "none" is a user-initiated navigation (typing the URL, a bookmark).
+  if (site) return site === "same-origin" || site === "none";
+
+  const origin = header(headers.origin);
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === headers.host;
+  } catch {
+    // An unparseable Origin is not a same-origin one.
+    return false;
+  }
+}
+
+function header(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
 }

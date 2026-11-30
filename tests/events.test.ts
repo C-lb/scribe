@@ -37,4 +37,16 @@ describe("EventBroker", () => {
     expect(() => broker.publish(status)).not.toThrow();
     expect(good).toHaveBeenCalled();
   });
+
+  it("keeps only the newest live event for replay", () => {
+    const broker = new EventBroker();
+    broker.publish(status);
+    for (let i = 0; i < 100; i++) broker.publish({ type: "live", committed: `w${i}`, tentative: "" });
+    const listener = vi.fn();
+    broker.replay(listener);
+    expect(listener.mock.calls.map((c) => c[0])).toEqual([
+      status,
+      { type: "live", committed: "w99", tentative: "" },
+    ]);
+  });
 });
