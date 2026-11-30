@@ -363,6 +363,10 @@ export function attachStreamRelay(server: http.Server, opts: StreamRelayOptions)
         // lower: pending takes go to the fallback rather than wait it out.
         session.stream.reset();
       }
+      // Coverage starts where this stream starts. Anything between the last
+      // stream's horizon and here was never heard: a chunk spanning it goes
+      // to the fallback instead of coming back short.
+      session.stream.begin(startSample / 16);
       current.set(id, conn);
       conn.open(released);
     });

@@ -117,7 +117,8 @@ export class Session {
     this.lastSummaryAt = this.now();
     // A restored session gets a fresh, empty one too: the browser reopens the
     // stream after a restart, and until it does each take() times out into
-    // the fallback.
+    // the fallback. The reopened stream's begin() marks where it started, so
+    // the chunk that straddles the restart falls back too.
     this.stream = deps.stream ?? (deps.streaming?.() ? new StreamLines() : undefined);
   }
 

@@ -305,6 +305,42 @@ describe("stream relay", () => {
     expect((await conn.config).startSample).toBe(480_000);
   });
 
+  it("a stream opened mid-chunk (restored session) sends that chunk to the fallback", async () => {
+    const { sidecar, session, browser } = await setup();
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 28_800 * 16 }));
+    const conn = await sidecar.nth(0);
+    await conn.config;
+    conn.socket.send(JSON.stringify(update([["Yeah,", 30_100, 30_400]], 31_000)));
+    await waitFor(() => session.stream.live.committed === "Yeah,");
+    expect(await session.stream.take(15_000, 30_000, 5000)).toBeNull();
+    expect(await session.stream.take(30_000, 31_000, 5000)).toBe("Yeah,");
+  });
+
+  it("a reconnect inside the finish window sends the tail chunk to the fallback", async () => {
+    const { sidecar, session, browser } = await setup();
+    const first = browser();
+    await opened(first);
+    first.send(JSON.stringify({ startSample: 0 }));
+    const conn0 = await sidecar.nth(0);
+    await conn0.config;
+    conn0.socket.send(JSON.stringify(update([["early", 1000, 1300]], 18_000)));
+    await waitFor(() => session.stream.live.committed === "early");
+    const tail = session.stream.take(0, 20_000, 5000);
+    first.send(JSON.stringify({ type: "finish" }));
+    await waitFor(() => conn0.texts.some((t) => t.type === "finish"));
+    // No final reply yet: the browser comes back at 20.5 s.
+    const second = browser();
+    await opened(second);
+    second.send(JSON.stringify({ startSample: 20_500 * 16 }));
+    const conn1 = await sidecar.nth(1);
+    await conn1.config;
+    conn1.socket.send(JSON.stringify(update([["later", 21_000, 21_300]], 41_000)));
+    expect(await tail).toBeNull();
+    expect(await session.stream.take(0, 20_000, 5000)).toBeNull();
+  });
+
   it("updates from a closed stream are ignored after a reconnect", async () => {
     const created: WebSocket[] = [];
     const { sidecar, session, browser } = await setup({ created });

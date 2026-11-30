@@ -66,6 +66,7 @@ describe("StreamLines", () => {
     const s = new StreamLines();
     s.apply(upd([w("a", 100, 300)], 30000));
     s.reset();
+    s.begin(30000);
     s.apply(upd([w("b", 31000, 31200)], 31500));
     const p = s.take(30000, 40000, 5000);
     s.apply(upd([w("c", 32000, 32100)], 40000));
@@ -125,6 +126,89 @@ describe("StreamLines", () => {
     await expect(newer).resolves.toBe("y");
     s.apply(upd([], 40000));
     await expect(older).resolves.toBe("x y");
+  });
+
+  describe("coverage", () => {
+    it("a restored session's fresh stream that opens mid-chunk sends that chunk to the fallback", async () => {
+      // Server restarted at 20 s, browser reopened the stream at 28.8 s.
+      const s = new StreamLines();
+      s.begin(28800);
+      s.apply(upd([w("Yeah,", 30100, 30400)], 31000));
+      await expect(s.take(15000, 30000, 5000)).resolves.toBeNull();
+    });
+
+    it("a pending take whose span the new stream cannot cover returns null at begin", async () => {
+      const s = new StreamLines();
+      const p = s.take(15000, 30000, 5000);
+      s.begin(28800);
+      await expect(p).resolves.toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("a reset mid-chunk leaves a gap: the straddling chunk falls back", async () => {
+      const s = new StreamLines();
+      s.begin(0);
+      s.apply(upd([w("before", 21000, 21400)], 22000));
+      s.reset();
+      s.begin(26000);
+      s.apply(upd([w("after", 27000, 27400)], 41000));
+      await expect(s.take(20000, 40000, 5000)).resolves.toBeNull();
+    });
+
+    it("a chunk wholly after the gap still comes off the stream", async () => {
+      const s = new StreamLines();
+      s.begin(0);
+      s.apply(upd([w("before", 1000, 1400)], 22000));
+      s.reset();
+      s.begin(26000);
+      s.apply(upd([w("after", 41000, 41400)], 61000));
+      await expect(s.take(40000, 60000, 5000)).resolves.toBe("after");
+    });
+
+    it("a chunk wholly before the loss point still comes off the stream", async () => {
+      const s = new StreamLines();
+      s.begin(0);
+      s.apply(upd([w("one", 1000, 1400)], 22000));
+      s.reset();
+      s.begin(26000);
+      await expect(s.take(0, 20000, 5000)).resolves.toBe("one");
+    });
+
+    it("allows up to a second of leading slack before the first stream begins", async () => {
+      const s = new StreamLines();
+      s.begin(300); // the socket took 300 ms to open
+      s.apply(upd([w("hi", 500, 800)], 20000));
+      await expect(s.take(0, 20000, 5000)).resolves.toBe("hi");
+    });
+
+    it("more than a second of leading slack falls back", async () => {
+      const s = new StreamLines();
+      s.begin(1500);
+      s.apply(upd([w("hi", 1600, 1800)], 20000));
+      await expect(s.take(0, 20000, 5000)).resolves.toBeNull();
+    });
+
+    it("a clean reconnect that picks up where the last stream committed is contiguous", async () => {
+      const s = new StreamLines();
+      s.begin(0);
+      s.apply(upd([w("a", 1000, 1200)], 25000));
+      s.begin(25000); // previous stream finished cleanly at 25 s
+      s.apply(upd([w("b", 26000, 26200)], 40000));
+      await expect(s.take(20000, 40000, 5000)).resolves.toBe("b");
+    });
+
+    it("a reconnect inside the finish window (no final reply) sends the tail chunk to the fallback", async () => {
+      const s = new StreamLines();
+      s.begin(0);
+      s.apply(upd([w("a", 1000, 1200)], 18000));
+      const p = s.take(0, 20000, 5000);
+      // Finish sent, browser reconnected before the final reply: the relay
+      // resets and begins the new stream at the recording position.
+      s.reset();
+      s.begin(20500);
+      await expect(p).resolves.toBeNull();
+      await expect(s.take(0, 20000, 5000)).resolves.toBeNull();
+    });
   });
 
   it("a take after an earlier timeout still gets the words", async () => {
