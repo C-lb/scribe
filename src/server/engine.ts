@@ -168,9 +168,13 @@ export function createEngine(deps: EngineDeps): EngineManager {
     const whisper: EngineOption = forcedGroq
       ? { id: "whisper", available: false, reason: "SCRIBE_STT=groq runs nothing locally" }
       : { id: "whisper", available: true };
-    const groq: EngineOption = config.groqApiKey
-      ? { id: "groq", available: true }
-      : { id: "groq", available: false, reason: "no GROQ_API_KEY is set" };
+    // SCRIBE_STT=local means audio never leaves the machine, key or no key.
+    const groq: EngineOption =
+      config.sttEngine === "local"
+        ? { id: "groq", available: false, reason: "SCRIBE_STT=local keeps audio on this Mac" }
+        : config.groqApiKey
+          ? { id: "groq", available: true }
+          : { id: "groq", available: false, reason: "no GROQ_API_KEY is set" };
     return [parakeet, whisper, groq];
   }
 
@@ -178,6 +182,8 @@ export function createEngine(deps: EngineDeps): EngineManager {
     if (config.sttEngine === "groq") return "groq";
     const available = new Set(options().filter((o) => o.available).map((o) => o.id));
     const saved = readSaved(file, readFile);
+    // A saved choice that is no longer on offer (groq under SCRIBE_STT=local,
+    // parakeet with the library gone) is ignored, not honoured.
     if (saved && available.has(saved)) return saved;
     return available.has("parakeet") ? "parakeet" : "whisper";
   }

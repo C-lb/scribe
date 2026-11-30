@@ -63,6 +63,9 @@ export function createTranscriber(config: Pick<Config, "sttEngine">, deps: SttDe
   async function transcribe(input: TranscribeInput): Promise<string> {
     const engine = current();
     if (engine === "groq") {
+      // engine.ts never offers groq under SCRIBE_STT=local; this is the
+      // backstop, so no path through the picker can ship audio off the Mac.
+      if (config.sttEngine === "local") throw new Error("Groq is the chosen engine but SCRIBE_STT=local keeps audio on this Mac");
       if (!deps.groq) throw new Error("Groq is the chosen engine but no GROQ_API_KEY is set");
       last = "groq";
       return deps.groq.transcribe(input);

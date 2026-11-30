@@ -98,6 +98,23 @@ describe("createEngine", () => {
     expect(byId.whisper.reason).toMatch(/SCRIBE_STT=groq/);
   });
 
+  it("engine: SCRIBE_STT=local marks groq unavailable even with a key", async () => {
+    const engine = createEngine({ config: config({ SCRIBE_STT: "local" }), sessionsLive: () => false, ...harness().deps });
+    const groq = engine.options().find((o) => o.id === "groq")!;
+    expect(groq.available).toBe(false);
+    expect(groq.reason).toMatch(/SCRIBE_STT=local/);
+    await expect(engine.set("groq")).rejects.toThrow(/SCRIBE_STT=local/);
+    expect(engine.current()).toBe("parakeet");
+  });
+
+  it("engine: SCRIBE_STT=local ignores a saved groq choice", () => {
+    const h = harness({ files: { [engineFilePath(config())]: JSON.stringify({ engine: "groq" }) } });
+    const engine = createEngine({ config: config({ SCRIBE_STT: "local" }), sessionsLive: () => false, ...h.deps });
+    expect(engine.current()).toBe("parakeet");
+  });
+
+  // A missing key is only allowed under SCRIBE_STT=local (loadConfig refuses
+  // it otherwise), so the local reason is the one shown.
   it("engine: groq is unavailable without a key", async () => {
     const engine = createEngine({
       config: loadConfig({
@@ -110,8 +127,8 @@ describe("createEngine", () => {
     });
     const groq = engine.options().find((o) => o.id === "groq")!;
     expect(groq.available).toBe(false);
-    expect(groq.reason).toMatch(/GROQ_API_KEY/);
-    await expect(engine.set("groq")).rejects.toThrow(/GROQ_API_KEY/);
+    expect(groq.reason).toMatch(/SCRIBE_STT=local/);
+    await expect(engine.set("groq")).rejects.toThrow(/unavailable/);
   });
 
   it("engine: set stops the old sidecar before starting the new one", async () => {
