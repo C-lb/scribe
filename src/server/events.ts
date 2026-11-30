@@ -25,6 +25,8 @@ export class EventBroker {
   /** live events arrive several times a second for the whole lecture and
    *  each one supersedes the last, so only the newest is kept for replay. */
   private latestLive: ScribeEvent | null = null;
+  /** After the final summary there is no live text: every word is in a line. */
+  private finished = false;
 
   subscribe(listener: (event: ScribeEvent) => void): () => void {
     this.listeners.add(listener);
@@ -32,8 +34,18 @@ export class EventBroker {
   }
 
   publish(event: ScribeEvent): void {
-    if (event.type === "live") this.latestLive = event;
-    else this.history.push(event);
+    if (event.type === "live") {
+      // A trailing throttle timer can fire after stop; the words it carries
+      // are already lines, and replaying them would show them twice.
+      if (this.finished) return;
+      this.latestLive = event;
+    } else {
+      if (event.type === "final") {
+        this.finished = true;
+        this.latestLive = null;
+      }
+      this.history.push(event);
+    }
     for (const listener of this.listeners) {
       try {
         listener(event);

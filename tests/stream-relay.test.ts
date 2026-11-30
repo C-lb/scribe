@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
 import http from "node:http";
+import net from "node:net";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { attachStreamRelay, type RelaySession, type StreamRelay } from "../src/server/stream-relay.js";
@@ -13,7 +14,7 @@ interface SidecarConn {
   texts: Record<string, unknown>[];
 }
 
-async function fakeSidecar() {
+async function fakeSidecar(opts: { busyFirst?: boolean } = {}) {
   const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await new Promise<void>((r) => wss.once("listening", () => r()));
   const conns: SidecarConn[] = [];
@@ -37,6 +38,8 @@ async function fakeSidecar() {
       }
     });
     conns.push(conn);
+    // The real sidecar refuses a second stream straight after the handshake.
+    if (opts.busyFirst && conns.length === 1) socket.close(4409, "a stream is already live");
     waiters.splice(0).forEach((w) => w());
   });
   const port = (wss.address() as AddressInfo).port;
@@ -74,25 +77,37 @@ afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
 });
 
-async function setup(opts: { streaming?: () => boolean; created?: WebSocket[]; finishTimeoutMs?: number } = {}) {
-  const sidecar = await fakeSidecar();
+async function setup(
+  opts: {
+    streaming?: () => boolean;
+    created?: WebSocket[];
+    finishTimeoutMs?: number;
+    busyFirst?: boolean;
+    connectSidecar?: (url: string) => WebSocket;
+    beforeRelay?: (server: http.Server) => void;
+    afterRelay?: (server: http.Server) => void;
+  } = {},
+) {
+  const sidecar = await fakeSidecar({ busyFirst: opts.busyFirst });
   const sessions = new Map<string, RelaySession>();
   const session = fakeSession();
   sessions.set("s1", session);
   const server = http.createServer();
+  opts.beforeRelay?.(server);
   const relay: StreamRelay = attachStreamRelay(server, {
     sessions,
     config: { localSttWsUrl: sidecar.url },
     streaming: opts.streaming ?? (() => true),
     finishTimeoutMs: opts.finishTimeoutMs,
-    connectSidecar: opts.created
+    connectSidecar: opts.connectSidecar ?? (opts.created
       ? (url) => {
           const ws = new WebSocket(url);
           opts.created!.push(ws);
           return ws;
         }
-      : undefined,
+      : undefined),
   });
+  opts.afterRelay?.(server);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   const port = (server.address() as AddressInfo).port;
   const origin = `http://127.0.0.1:${port}`;
@@ -309,5 +324,71 @@ describe("stream relay", () => {
     conn.socket.send(JSON.stringify(update([["fresh", 2000, 2300]], 2300)));
     await waitFor(() => session.stream.live.committed.includes("fresh"));
     expect(session.stream.live.committed).toBe("fresh");
+  });
+
+  it("ends the stream rather than drop audio when the sidecar never opens", async () => {
+    // A TCP listener that never answers the handshake: the sidecar socket
+    // stays CONNECTING and the relay's pre-open buffer fills.
+    const held: net.Socket[] = [];
+    const silent = net.createServer((socket) => held.push(socket));
+    await new Promise<void>((r) => silent.listen(0, "127.0.0.1", () => r()));
+    cleanups.push(() => {
+      held.forEach((socket) => socket.destroy());
+      return new Promise<void>((r) => silent.close(() => r()));
+    });
+    const url = `ws://127.0.0.1:${(silent.address() as AddressInfo).port}/stream`;
+    const { session, browser } = await setup({ connectSidecar: () => new WebSocket(url) });
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 0 }));
+    const pending = session.stream.take(0, 10_000, 5000);
+    const code = closed(ws);
+    const half = Buffer.alloc(16_000 * 4 * 0.5); // the browser's 0.5 s frame
+    for (let i = 0; i < 21; i++) ws.send(half); // 10.5 s
+    expect(await code).toBe(1011);
+    expect(await pending).toBeNull();
+  });
+
+  it("ends the stream rather than drop audio when the open sidecar falls behind", async () => {
+    const created: WebSocket[] = [];
+    const { sidecar, session, browser } = await setup({ created });
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 0 }));
+    await (await sidecar.nth(0)).config;
+    Object.defineProperty(created[0], "bufferedAmount", { get: () => 10_000_000 });
+    const pending = session.stream.take(0, 10_000, 5000);
+    const code = closed(ws);
+    ws.send(Buffer.alloc(32_000));
+    expect(await code).toBe(1011);
+    expect(await pending).toBeNull();
+  });
+
+  it("a busy retry resends every frame the refused socket swallowed", async () => {
+    const { sidecar, browser } = await setup({ busyFirst: true });
+    const ws = browser();
+    await opened(ws);
+    ws.send(JSON.stringify({ startSample: 16_000 }));
+    const frames = [1, 2, 3].map((v) => Buffer.from(new Float32Array([v, v, v]).buffer));
+    for (const f of frames) ws.send(f);
+    const retry = await sidecar.nth(1);
+    expect((await retry.config).startSample).toBe(16_000);
+    await waitFor(() => retry.frames.length === 3);
+    expect(retry.frames.map((f) => [...new Float32Array(f.buffer, f.byteOffset, 3)][0])).toEqual([1, 2, 3]);
+  });
+
+  it("404s a malformed percent escape instead of throwing", async () => {
+    const { browser } = await setup();
+    expect(await refused(browser("%E0%A4%A"))).toBe(404);
+  });
+
+  it("keeps an error listener on a socket it refuses", async () => {
+    const listenerCounts: number[] = [];
+    const { browser } = await setup({
+      afterRelay: (server) =>
+        server.on("upgrade", (_req, socket) => listenerCounts.push(socket.listenerCount("error"))),
+    });
+    expect(await refused(browser("nope"))).toBe(404);
+    expect(listenerCounts[0]).toBeGreaterThan(0);
   });
 });

@@ -300,6 +300,11 @@ export class Session {
   private async transcribeChunk(input: { startMs: number; endMs: number; audio: Buffer }): Promise<string> {
     if (this.stream) {
       const streamed = await this.stream.take(input.startMs, input.endMs, STREAM_WAIT_MS);
+      // The take moved these words out of the live text and into a line, so
+      // the page's live text is stale until the next sidecar reply. Refresh it
+      // now; after the final reply there may never be another.
+      const { committed, tentative } = this.stream.live;
+      this.events.publish({ type: "live", committed, tentative });
       if (streamed !== null) return streamed;
     }
     // Built only here, off the stream path: the stream needs no bias prompt.

@@ -101,7 +101,12 @@ export function attachStreamRelay(server: http.Server, opts: StreamRelayOptions)
     private sidecar: WebSocket | null = null;
     private buffered: Buffer[] = [];
     private bufferedBytes = 0;
-    private droppedLogged = false;
+    /** Frames sent since the sidecar socket opened and before its first
+     *  reply. A 4409 comes right after the handshake, so these went into a
+     *  socket that was already refusing; the retry sends them again. */
+    private unacked: Buffer[] = [];
+    private unackedBytes = 0;
+    private acked = false;
     private finishing: Promise<void> | null = null;
     private finishTimer: ReturnType<typeof setTimeout> | null = null;
     private done = false;
@@ -135,13 +140,16 @@ export function attachStreamRelay(server: http.Server, opts: StreamRelayOptions)
     private connectSidecar(): void {
       const sidecar = connect(opts.config.localSttWsUrl);
       this.sidecar = sidecar;
+      this.acked = false;
+      this.unacked = [];
+      this.unackedBytes = 0;
       this.sidecarClosed = new Promise((r) => sidecar.once("close", () => r()));
       sidecar.on("open", () => {
         if (this.done || sidecar !== this.sidecar) return sidecar.close(CLOSE.finished);
         sidecar.send(
           JSON.stringify({ sessionId: this.id, startSample: this.startSample, vocabulary: this.session.vocabulary }),
         );
-        for (const frame of this.buffered) sidecar.send(frame);
+        for (const frame of this.buffered) this.send(sidecar, frame);
         this.buffered = [];
         this.bufferedBytes = 0;
         if (this.finishing) sidecar.send(JSON.stringify({ type: "finish" }));
@@ -150,6 +158,11 @@ export function attachStreamRelay(server: http.Server, opts: StreamRelayOptions)
       // socket still delivers is dropped by the generation check, not by luck.
       sidecar.on("message", (data: RawData, isBinary: boolean) => {
         if (isBinary || !this.isCurrent) return;
+        if (sidecar === this.sidecar) {
+          this.acked = true;
+          this.unacked = [];
+          this.unackedBytes = 0;
+        }
         let message: StreamUpdate & { final?: boolean };
         try {
           message = JSON.parse(String(data));
@@ -172,8 +185,21 @@ export function attachStreamRelay(server: http.Server, opts: StreamRelayOptions)
       });
       sidecar.on("close", (code) => {
         if (this.done || sidecar !== this.sidecar) return;
-        if (code === SIDECAR_BUSY && this.busyRetries < BUSY_RETRIES) {
+        if (code === SIDECAR_BUSY && this.busyRetries < BUSY_RETRIES && !this.acked) {
           // The stream this one superseded has not let go of the sidecar yet.
+          // Everything sent since the handshake went nowhere: it goes first
+          // in the retry's buffer, or the sidecar's sample clock would skip it.
+          const frames = [...this.unacked, ...this.buffered];
+          const bytes = this.unackedBytes + this.bufferedBytes;
+          if (bytes > MAX_BUFFER_BYTES) {
+            console.error(`[scribe] stream ${this.id}: too much audio held across a busy retry`);
+            this.lost();
+            return;
+          }
+          this.buffered = frames;
+          this.bufferedBytes = bytes;
+          this.unacked = [];
+          this.unackedBytes = 0;
           this.busyRetries += 1;
           setTimeout(() => !this.done && this.connectSidecar(), BUSY_RETRY_MS);
           return;
@@ -183,23 +209,34 @@ export function attachStreamRelay(server: http.Server, opts: StreamRelayOptions)
       });
     }
 
-    /** A binary frame from the browser. */
+    private send(sidecar: WebSocket, frame: Buffer): void {
+      sidecar.send(frame);
+      if (!this.acked && this.unackedBytes <= MAX_BUFFER_BYTES) {
+        this.unacked.push(frame);
+        this.unackedBytes += frame.length;
+      }
+    }
+
+    /** A binary frame from the browser. Never dropped: the sidecar times
+     *  words by samples received, so one missing frame would shift every
+     *  later word. Audio that cannot be held ends the stream instead, and
+     *  the browser reconnects with a true startSample. */
     audio(frame: Buffer): void {
       if (this.done || this.finishing) return;
       const sidecar = this.sidecar;
-      if (sidecar?.readyState === WebSocket.OPEN && sidecar.bufferedAmount < MAX_BUFFER_BYTES) {
-        sidecar.send(frame);
-        return;
+      if (sidecar?.readyState === WebSocket.OPEN) {
+        if (sidecar.bufferedAmount >= MAX_BUFFER_BYTES) {
+          console.error(`[scribe] stream ${this.id}: sidecar not keeping up; ending the stream`);
+          return this.lost();
+        }
+        return this.send(sidecar, frame);
       }
-      if (sidecar?.readyState !== WebSocket.OPEN && this.bufferedBytes + frame.length <= MAX_BUFFER_BYTES) {
-        this.buffered.push(frame);
-        this.bufferedBytes += frame.length;
-        return;
+      if (this.bufferedBytes + frame.length > MAX_BUFFER_BYTES) {
+        console.error(`[scribe] stream ${this.id}: sidecar not open after 10 s of audio; ending the stream`);
+        return this.lost();
       }
-      if (!this.droppedLogged) {
-        this.droppedLogged = true;
-        console.error(`[scribe] stream ${this.id}: sidecar not keeping up; dropping audio (chunks fall back)`);
-      }
+      this.buffered.push(frame);
+      this.bufferedBytes += frame.length;
     }
 
     /** Ask the sidecar for its tail. Resolves on the final reply or the timeout. */
@@ -267,13 +304,24 @@ export function attachStreamRelay(server: http.Server, opts: StreamRelayOptions)
   };
 
   const onUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
+    // Node takes its own error listener off the socket before emitting
+    // "upgrade". Without one, a client resetting mid-refusal (a closed tab, a
+    // reconnect loop against a stopped session) is an uncaught ECONNRESET.
+    socket.on("error", (error) => {
+      console.error(`[scribe] stream upgrade socket error: ${error.message}`);
+    });
     const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
     const match = PATH.exec(pathname);
     if (!match) return refuse(socket, 404, "Not Found");
     // WebSocket upgrades never pass through Express, so sameOriginOnly() does
     // not see them: the same rule is applied here by hand.
     if (!isSameOrigin(req.headers)) return refuse(socket, 403, "Forbidden");
-    const id = decodeURIComponent(match[1]);
+    let id: string;
+    try {
+      id = decodeURIComponent(match[1]);
+    } catch {
+      return refuse(socket, 404, "Not Found");
+    }
     const session = opts.sessions.get(id);
     if (!opts.streaming() || !session?.stream || !session.isRecording) {
       return refuse(socket, 404, "Not Found");

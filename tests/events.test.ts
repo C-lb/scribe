@@ -49,4 +49,14 @@ describe("EventBroker", () => {
       { type: "live", committed: "w99", tentative: "" },
     ]);
   });
+
+  it("forgets live text once the final summary is out", () => {
+    const broker = new EventBroker();
+    broker.publish({ type: "live", committed: "tail words", tentative: "" });
+    broker.publish({ type: "final", markdown: "# Notes" });
+    broker.publish({ type: "live", committed: "late trailing", tentative: "" });
+    const listener = vi.fn();
+    broker.replay(listener);
+    expect(listener.mock.calls.map((c) => c[0].type)).toEqual(["final"]);
+  });
 });

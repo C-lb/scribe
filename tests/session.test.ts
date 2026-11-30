@@ -384,6 +384,27 @@ describe("Session with a Parakeet stream", () => {
     expect(session.stream).toBe(stream);
   });
 
+  it("publishes fresh live text once a chunk takes its span", async () => {
+    const stream = quickStream();
+    const { session } = await makeSession({ stream });
+    const events: unknown[] = [];
+    session.events.subscribe((e) => events.push(e));
+    commit(stream, 1, "streamed words");
+    stream.apply({
+      committedWords: [{ text: "next", startMs: 20_100, endMs: 20_400 }],
+      committedThroughMs: 20_500,
+      tentative: "and",
+    });
+
+    await session.ingestChunk(chunk(1));
+
+    expect(events.filter((e) => (e as { type: string }).type === "live").at(-1)).toEqual({
+      type: "live",
+      committed: "next",
+      tentative: "and",
+    });
+  });
+
   it("does not call transcribe or fallback when the stream answers", async () => {
     const stream = quickStream();
     const fallback = vi.fn().mockResolvedValue("from fallback");
