@@ -471,9 +471,15 @@ describe("engine routes", () => {
       SCRIBE_LOCAL_STT_PORT: String(sttPort),
     } as NodeJS.ProcessEnv);
     const sessions = new Map<string, Session>();
+    /** One entry per sidecar stop() call, so a test can wait for a switch
+     *  to be under way instead of sleeping. */
+    const stops: number[] = [];
     const sidecar = () => ({
       start: () => {},
-      stop: () => new Promise<void>((r) => setTimeout(r, stopMs)),
+      stop: () => {
+        stops.push(Date.now());
+        return new Promise<void>((r) => setTimeout(r, stopMs));
+      },
       running: () => false,
     });
     const files: Record<string, string> = {};
@@ -501,7 +507,7 @@ describe("engine routes", () => {
     };
     const server = createApp(config, deps, [], { engine, sessions, readPressure }).listen(0);
     const port = (server.address() as { port: number }).port;
-    return { base: `http://127.0.0.1:${port}`, server, dir, sessions, config, deps };
+    return { base: `http://127.0.0.1:${port}`, server, dir, sessions, config, deps, stops };
   }
 
   /** A stand-in sidecar that answers only /health, with whatever body the
@@ -605,16 +611,17 @@ describe("engine routes", () => {
       },
       body: Buffer.from("fake wav"),
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const state = JSON.parse(await readFile(path.join(dir, id, "session.json"), "utf8"));
-    expect(state.engine).toBe("parakeet");
+    await vi.waitFor(async () => {
+      const state = JSON.parse(await readFile(path.join(dir, id, "session.json"), "utf8"));
+      expect(state.engine).toBe("parakeet");
+    });
     server.close();
   });
 
   it("server: POST /api/sessions 409s while an engine switch is in flight", async () => {
-    const { base, server, dir } = await appWithEngine(100);
+    const { base, server, dir, stops } = await appWithEngine(100);
     const switching = put(base, "whisper");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.waitFor(() => expect(stops).toHaveLength(1));
     const refused = await fetch(`${base}/api/sessions`, { method: "POST" });
     expect(refused.status).toBe(409);
     expect((await switching).status).toBe(200);
@@ -630,9 +637,10 @@ describe("engine routes", () => {
       },
       body: Buffer.from("fake wav"),
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const state = JSON.parse(await readFile(path.join(dir, id, "session.json"), "utf8"));
-    expect(state.engine).toBe("whisper");
+    await vi.waitFor(async () => {
+      const state = JSON.parse(await readFile(path.join(dir, id, "session.json"), "utf8"));
+      expect(state.engine).toBe("whisper");
+    });
     server.close();
   });
 
@@ -695,6 +703,30 @@ describe("engine routes", () => {
     sidecar.server.close();
   });
 
+  it("server: on the stream, a fallback backlog still shows in behindMs", async () => {
+    const sidecar = await fakeHealth({
+      ready: true, state: "ready", footprintMb: 400, behindMs: 0, model: "m", error: null,
+    });
+    const { base, server } = await appWithEngine(0, { sttPort: sidecar.port, streams: true });
+    const { id } = await (await fetch(`${base}/api/sessions`, { method: "POST" })).json();
+    // No stream ever connects: the chunk sits waiting on take(), then the fallback.
+    await fetch(`${base}/api/sessions/${id}/chunk`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "audio/wav",
+        "X-Chunk-Index": "1",
+        "X-Chunk-Start-Ms": "0",
+        "X-Chunk-End-Ms": "20000",
+      },
+      body: Buffer.from("fake wav"),
+    });
+    await vi.waitFor(async () => {
+      expect((await (await fetch(`${base}/api/engine`)).json()).behindMs).toBeGreaterThanOrEqual(100);
+    });
+    server.close();
+    sidecar.server.close();
+  });
+
   it("server: off the stream, behindMs is the live session's oldest waiting chunk", async () => {
     const sidecar = await fakeHealth({ ready: true, model: "m", footprintMb: 900 });
     let finish: (text: string) => void = () => {};
@@ -714,13 +746,14 @@ describe("engine routes", () => {
       },
       body: Buffer.from("fake wav"),
     });
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    const waiting = (await (await fetch(`${base}/api/engine`)).json()).behindMs;
-    expect(waiting).toBeGreaterThanOrEqual(100);
+    await vi.waitFor(async () => {
+      expect((await (await fetch(`${base}/api/engine`)).json()).behindMs).toBeGreaterThanOrEqual(100);
+    });
 
     finish("hello");
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect((await (await fetch(`${base}/api/engine`)).json()).behindMs).toBe(0);
+    await vi.waitFor(async () => {
+      expect((await (await fetch(`${base}/api/engine`)).json()).behindMs).toBe(0);
+    });
     server.close();
     sidecar.server.close();
   });

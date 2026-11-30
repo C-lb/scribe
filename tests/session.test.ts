@@ -182,13 +182,14 @@ describe("Session", () => {
     const flag = session.flag(12_000);
     expect(flag).toEqual({ atMs: 12_000, chunkIndex: 1 });
 
-    // flag() persists fire-and-forget (`void this.persist()`), so give the
-    // write a tick to land before reading it back.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    const saved = JSON.parse(
-      await readFile(path.join(session.dir, "transcript.json"), "utf8"),
-    );
-    expect(saved.flags).toEqual([{ atMs: 12_000, chunkIndex: 1 }]);
+    // flag() persists fire-and-forget (`void this.persist()`), so wait for
+    // the write to land before reading it back.
+    await vi.waitFor(async () => {
+      const saved = JSON.parse(
+        await readFile(path.join(session.dir, "transcript.json"), "utf8"),
+      );
+      expect(saved.flags).toEqual([{ atMs: 12_000, chunkIndex: 1 }]);
+    });
   });
 
   it("leaves chunkIndex null for a flag with no line covering that timestamp yet", async () => {

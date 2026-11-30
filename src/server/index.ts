@@ -264,14 +264,14 @@ export function createApp(
       const [sidecar, pressure] = await Promise.all([engine.sidecar(), readPressure()]);
       const live = liveSessionId();
       // On the stream, the sidecar knows how far its commit horizon trails
-      // the audio. Off it, the oldest chunk still waiting for a line says
-      // the same thing.
+      // the audio. The oldest chunk still waiting for a line says the same
+      // thing off it, and on it catches a fallback backlog the sidecar never
+      // sees (a stream that dropped and left chunks to re-decode).
+      const sessionBehind = live !== null ? sessions.get(live)!.behindMs : 0;
       const behindMs =
         engine.streaming() && sidecar?.behindMs != null
-          ? sidecar.behindMs
-          : live !== null
-            ? sessions.get(live)!.behindMs
-            : 0;
+          ? Math.max(sidecar.behindMs, sessionBehind)
+          : sessionBehind;
       return {
         sidecar: sidecar?.state ?? null,
         footprintMb: sidecar?.footprintMb ?? null,
