@@ -6,3 +6,7 @@ dist/
 
 # Playwright MCP scratch output
 .playwright-mcp/
+
+# transcribe.cpp checkout and build, plus spike scratch
+stt/vendor/
+spike/
