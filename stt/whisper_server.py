@@ -8,7 +8,7 @@ MLXSTTBackend), minus the desktop app.
 
 Protocol, deliberately smaller than a multipart form:
 
-  GET  /health                       -> {"ready": bool, "model": str}
+  GET  /health                       -> {"ready": bool, "model": str, "footprintMb": float}
   POST /transcribe?language=en&prompt=...   body: 16 kHz mono 16-bit WAV
                                      -> {"text": str, "duration": float}
 
@@ -21,6 +21,7 @@ Whisper's initial_prompt, which is what keeps proper nouns stable across
 from __future__ import annotations
 
 import argparse
+import ctypes
 import io
 import json
 import os
@@ -42,6 +43,19 @@ lock = threading.Lock()
 
 def log(message: str) -> None:
     print(f"[scribe-stt] {message}", file=sys.stderr, flush=True)
+
+
+_libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+
+
+def footprint_mb() -> float:
+    """This process's phys_footprint, the figure Activity Monitor shows. RSS
+    leaves out most of what Metal allocates."""
+    buf = ctypes.create_string_buffer(512)
+    if _libproc.proc_pid_rusage(os.getpid(), 2, buf) != 0:  # RUSAGE_INFO_V2
+        return 0.0
+    # rusage_info_v2: uuid[16], then u64 fields; ri_phys_footprint is the 8th.
+    return round(int.from_bytes(buf.raw[72:80], "little") / 1e6, 1)
 
 
 def decode_wav(data: bytes) -> np.ndarray:
@@ -122,7 +136,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if urlparse(self.path).path != "/health":
             return self.send_json(404, {"error": "not found"})
-        self.send_json(200, {"ready": state["ready"], "model": state["model"], "error": state["error"]})
+        self.send_json(200, {"ready": state["ready"], "model": state["model"],
+                             "error": state["error"], "footprintMb": footprint_mb()})
 
     def do_POST(self) -> None:  # noqa: N802
         url = urlparse(self.path)
