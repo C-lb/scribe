@@ -6,9 +6,10 @@ bottom for people who want the numbers.
 
 ## The short version
 
-You press record. Scribe listens through your microphone, chops the sound into small
-pieces, sends each piece away to be turned into words, and glues the words back
-together into a transcript. While that happens, it also keeps writing a summary of
+You press record. Scribe listens through your microphone and turns the sound into words
+in two ways at once. A live stream shows words within a second or two, and the sound is
+also chopped into small pieces that become the saved transcript lines. Scribe glues the
+words back together into a transcript. While that happens, it also keeps writing a summary of
 what has been said so far. When you press stop, it writes the full notes.
 
 Think of it like a friend sitting next to you in class. They listen, they scribble
@@ -19,18 +20,29 @@ margin so you can see the shape of the lesson without rereading everything.
 
 ```mermaid
 flowchart TD
-    A[Microphone] --> B[Chop into pieces<br/>at quiet moments]
+    A[Microphone] --> S[Stream every half second<br/>to the Parakeet sidecar]
+    A --> B[Chop into pieces<br/>at quiet moments]
+    S --> S2[Live words appear<br/>in the browser]
+    S --> S3[Server keeps the words<br/>the stream has settled on]
     B --> C{Is this piece<br/>silent?}
     C -->|Yes| D[Throw it away.<br/>Never sent.]
-    C -->|No| E[Shrink to 16kHz<br/>and save as WAV]
-    E --> F[Send to Whisper<br/>on Groq]
-    F --> G{Is the answer<br/>a known lie?}
+    C -->|No| T{Did the stream<br/>cover this piece<br/>within 5 seconds?}
+    T -->|Yes| S4[Cut the piece's words<br/>out of the stream]
+    T -->|No| E[Shrink to 16kHz<br/>and save as WAV]
+    E --> F[Send to Groq, or to<br/>the local model if no key]
+    S4 --> G{Is the answer<br/>a known lie?}
+    F --> G
     G -->|Yes| H[Drop it.<br/>Write nothing.]
     G -->|No| I[Fix course words,<br/>e.g. Nyquist]
     I --> J[Add a line to<br/>the transcript]
     J --> K[Show it in the<br/>browser instantly]
     J --> L[Every few minutes,<br/>Claude writes a summary]
 ```
+
+This is the path when the engine is Parakeet. With Whisper or Groq there is no stream,
+so every piece takes the bottom branch: it is shrunk, sent to that engine, and checked.
+The stream is a bonus on top of the pieces, never a replacement for them. If the stream
+is down, late or never connected, the pieces still carry every word.
 
 ### 1. Listening
 
@@ -60,16 +72,63 @@ it gets dropped.
 
 ### 4. Turning sound into words
 
-The surviving piece is shrunk to 16,000 measurements per second, in mono, which is
-exactly the format the transcription model wants. Then it is sent to **Whisper**, a
-speech to text model made by OpenAI, running on **Groq**, a company whose chips run
-these models very fast.
+Scribe has three engines, and you pick one in the header before you press record. The
+choice is locked while a recording is running.
 
-Whisper sends back text.
+- **Parakeet** is a speech to text model made by NVIDIA. It runs on your Mac in a small
+  helper program (the "sidecar"), and it is the only engine that can work on a stream.
+  While you speak, the browser sends the microphone sound to the server every half
+  second, and the server passes it to the sidecar. The sidecar answers with words it has
+  settled on, each with a start and end time, and with how far into the recording it is
+  sure of. The browser shows these words as a live line within a second or two, long
+  before the first twenty second piece is complete.
+- **Whisper** is a model made by OpenAI. It also runs on your Mac, but it only reads
+  whole pieces, so a line appears after the piece ends. This is how Scribe worked before
+  Parakeet was added.
+- **Groq** is a company whose chips run Whisper very fast in the cloud. It also reads
+  whole pieces.
+
+Only one local model runs at a time, because an 8 GB Mac cannot hold both next to a
+browser. Changing the engine stops the running sidecar, waits for it to exit and starts
+the other one, which takes a few seconds. The choice is saved to `engine.json`, in the
+folder that holds the sessions folder, so it survives a restart. Without a saved choice,
+Scribe uses Parakeet if its library has been built (see the README) and Whisper if not.
+
+**How a Parakeet piece becomes a line.** The twenty second pieces still exist and still
+decide where lines start and end. When a piece arrives, the server asks the stream for
+the words that fall inside that piece's time span. A span counts as complete once the
+stream's "settled" point has moved past its end. If that has not happened within five
+seconds, the piece is transcribed the old way instead: by Groq when a key is set and
+`SCRIBE_STT` is not `local`, and by the local sidecar otherwise. This is why a dropped
+network connection or a restarted sidecar costs nothing: the audio is already in the
+piece.
+
+**The stream restarts itself.** Over the spike's one hour replay, the sidecar's memory
+grew by about 4.3 MB a minute, because the native stream keeps its whole history. So after
+every 20 minutes of audio the sidecar closes the stream and opens a new one, carrying on
+from the current sample position so times stay on the recording's clock.
+
+**The readout.** Next to the timer, the recording bar shows a line such as
+`Parakeet · 410 MB · Load: normal`. The browser refreshes it every 5 seconds, but only
+while the page is visible.
+
+- **Memory** is the sidecar's own `phys_footprint`, which it reports on its `/health`
+  address. This is the figure in the Memory column of Activity Monitor. It includes the
+  GPU buffers that the plainer "resident memory" number leaves out, which in the spike
+  was more than half of the total. It shows a dash on Groq, where nothing runs locally.
+- **Load** combines macOS's memory pressure level with how far transcription is behind.
+  It reads `normal` when pressure is normal and transcription is no more than 5 seconds
+  behind. It reads `heavy` when the system reports warning pressure or transcription is
+  more than 5 seconds behind. It reads `critical` when the system reports critical
+  pressure, and then a second line suggests Groq for the next recording. "Behind" on
+  Parakeet is the gap between the audio received and the stream's settled point. On
+  Whisper and Groq it is the age of the oldest piece still waiting for its line.
 
 ### 5. Whisper is a guesser, not a listener
 
-This matters more than anything else on this page.
+This matters more than anything else on this page. It applies to Whisper, which runs on
+Groq or locally. Parakeet works differently, and Scribe has not shown that it makes the
+same mistake, but the checks below run on every line whichever engine wrote it.
 
 Whisper does not "hear words and write them down". It writes the **most likely next
 word**, over and over, using the sound as a hint. It is closer to a very good guesser
@@ -89,7 +148,7 @@ It writes these confidently, in perfect grammar, when the room was completely qu
 
 ### 6. Why one small lie becomes a big one
 
-Scribe tells Whisper what was said just before, so it keeps spelling names and
+When it sends a piece to Whisper, Scribe tells it what was said just before, so it keeps spelling names and
 technical terms the same way through the whole lecture. That is genuinely useful. It
 is how "Nyquist" stays "Nyquist" instead of becoming "nikeist" halfway through.
 
@@ -131,19 +190,32 @@ becomes ready.
 **Everything stays on your machine.** The server only accepts connections from your
 own computer, and it refuses commands that come from other websites. Audio and
 transcripts are written to a folder on your disk. The only things that leave are the
-audio pieces going to Groq and the transcript text going to Claude.
+audio pieces going to Groq and the transcript text going to Claude. With Parakeet or
+Whisper chosen, audio goes to Groq only for a piece the local engine could not handle in
+time, and never at all when `SCRIBE_STT=local`.
 
 ## Exact settings
 
 | Thing | Value | Where |
 | --- | --- | --- |
-| Transcription model | `whisper-large-v3-turbo` | `src/server/groq.ts` |
+| Groq transcription model | `whisper-large-v3-turbo` | `src/server/groq.ts` |
+| Local Whisper weights | `SCRIBE_LOCAL_MODEL`, default `mlx-community/whisper-large-v3-turbo` | `src/server/config.ts` |
+| Parakeet weights | `SCRIBE_PARAKEET_MODEL`, a `repo/file.gguf@revision` string, default the pinned Q8_0 file at revision `7e948f21b7bdbac698d3318db9d350f1096f3b6c` | `src/server/config.ts` |
+| Live stream | `SCRIBE_STREAM`, default on; `false` keeps Parakeet piece by piece with no live line | `src/server/config.ts` |
+| Engine rule | `SCRIBE_STT`: `auto`, `local` or `groq`; `groq` runs nothing locally and forces the Groq choice | `src/server/config.ts` |
+| Saved engine choice | `engine.json`, beside the sessions folder | `src/server/engine.ts` |
+| Stream frame | 0.5 s, 8000 samples of 16 kHz float32 | `src/web/stream.js` |
+| Wait for the stream | 5 s, then the piece is transcribed the old way | `src/server/session.ts` |
+| Stream restart | after 20 minutes of audio | `stt/parakeet_server.py` |
+| Live line rate | at most one update every 250 ms | `src/server/stream-relay.ts` |
+| Heavy load | system warning pressure, or more than 5 s behind | `src/server/load.ts` |
+| Critical load | system critical pressure | `src/server/load.ts` |
 | Summary model | `claude-opus-5` | `src/server/claude.ts` |
 | Chunk length | ~20s, cut in a 15 to 25s window | `src/web/audio/chunker.js` |
 | Quiet frame scanned | 100 ms | `src/web/audio/chunker.js` |
 | Silence threshold | RMS 0.0025, about -52 dBFS | `src/web/audio/level.js` |
 | Audio sent as | 16 kHz mono, 16-bit PCM WAV | `src/web/audio/resample.js`, `wav.js` |
-| Randomness | temperature 0, so the same audio gives the same text | `src/server/groq.ts` |
+| Randomness | temperature 0 on Groq, so the same audio gives the same text | `src/server/groq.ts` |
 | Retries | 3 attempts, backoff, honours `retry-after` | `src/server/retry.ts` |
 | Server address | `127.0.0.1:4747` | `src/server/index.ts` |
 
@@ -160,13 +232,21 @@ audio pieces going to Groq and the transcript text going to Claude.
 | `audio/wav.js` | Writes the WAV file |
 | `audio/recorder.js` | Runs the whole recording, handles the mic being taken away |
 | `upload.js` | Queues pieces and sends them |
+| `stream.js` | Sends the live audio stream to the server and reconnects if it drops |
+| `engine.js` | The engine picker and the memory and load readout |
 | `app.js` | The page itself |
 
 **Server side, `src/server/`**
 
 | File | Job |
 | --- | --- |
-| `groq.ts` | Calls Whisper |
+| `groq.ts` | Calls Whisper on Groq |
+| `engine.ts` | The engine picker: which sidecar runs, the saved choice, the readout's numbers |
+| `local-stt.ts` | Starts and talks to the local sidecar |
+| `stt.ts` | Sends each piece to the chosen engine and picks the fallback |
+| `stream-relay.ts` | Passes the browser's audio stream to the Parakeet sidecar and the live words back |
+| `stream-lines.ts` | Keeps the stream's words and cuts them into lines |
+| `load.ts` | Reads macOS memory pressure and works out the load level |
 | `hallucination.ts` | The list of known fake phrases |
 | `session.ts` | Runs one recording, one piece at a time, in order |
 | `transcript.ts` | Holds the lines |
@@ -179,3 +259,11 @@ Used by both sides. It is served to the browser at `/shared`, which is easy to
 forget: a browser file importing from here will 404 and take the whole page down
 with it if that mount is ever removed. See `tests/module-graph.test.ts`, which
 exists to catch exactly that.
+
+**Local sidecars, `stt/`**
+
+| File | Job |
+| --- | --- |
+| `parakeet_server.py` | Runs Parakeet: the live stream, the single piece fallback, `/health` |
+| `whisper_server.py` | Runs local Whisper, piece by piece |
+| `build_transcribe.sh` | Builds the library Parakeet needs |

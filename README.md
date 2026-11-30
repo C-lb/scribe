@@ -1,6 +1,6 @@
 # Scribe
 
-Scribe is a localhost web app that records a lecture from your microphone, transcribes it in roughly 20-second chunks through Groq's Whisper API, and keeps a running Claude-written summary next to the live transcript as it goes. When you stop recording, it writes a full Markdown revision document from the whole transcript.
+Scribe is a localhost web app that records a lecture from your microphone and transcribes it with one of three engines you pick in the header: Parakeet on this Mac (with a live line of text while you speak), Whisper on this Mac, or Groq's Whisper API in the cloud. Lines are saved in roughly 20-second chunks. It also keeps a running Claude-written summary next to the live transcript as it goes. When you stop recording, it writes a full Markdown revision document from the whole transcript.
 
 For how the recording and transcription pipeline actually works, in plain language, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -15,10 +15,19 @@ cp .env.example .env
 
 Fill in both keys in `.env`:
 
-- `GROQ_API_KEY`: used for speech-to-text until the local model is loaded, or always with `SCRIBE_STT=groq` (see "Local transcription").
+- `GROQ_API_KEY`: used for speech-to-text until the local model is loaded, for any chunk the Parakeet stream is late on, or always with `SCRIBE_STT=groq` (see "Local transcription").
 - `ANTHROPIC_API_KEY`: used for the running and final summaries.
 
 `.env` is listed in `.gitignore` and must never be committed.
+
+**Optional: build Parakeet.** Parakeet needs a compiled library, which is not in the repo:
+
+```bash
+uv tool install cmake      # if you don't have CMake
+bash stt/build_transcribe.sh
+```
+
+This needs CMake and the Xcode command-line tools (`xcode-select --install`). It clones and builds [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (pinned to one commit) and puts the library at `stt/vendor/transcribe.cpp/build/src/libtranscribe.dylib`. Without it the engine picker offers Whisper and Groq only, and says why Parakeet is greyed out.
 
 ## Running
 
@@ -106,15 +115,25 @@ Each recording gets its own directory under `~/scribe/sessions/<timestamp>/` (ov
 
 ## Local transcription
 
-Scribe can run Whisper on this Mac instead of sending audio to Groq. On start it launches `stt/whisper_server.py` through [uv](https://docs.astral.sh/uv/) with [mlx-whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper), which runs the model on the GPU via Apple's MLX framework (the same route Voicebox's desktop app takes, without the app). Nothing leaves the machine and there is no per-hour charge.
+The engine picker in the header chooses between three engines. The choice is locked while a recording is live and is saved to `engine.json` next to the sessions folder (by default `~/scribe/engine.json`), so it survives a restart. With nothing saved, Scribe starts on Parakeet if the library is built and on Whisper if not.
 
-The engine is chosen per chunk. While the sidecar is still resolving its environment or loading the model, chunks go to Groq; once it reports ready they go local, with no restart. The start-up log says what will happen, and the sidecar's own lines are forwarded with a `local Whisper:` prefix.
+- **Parakeet (live text).** [Parakeet](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) runs through transcribe.cpp on the GPU. While you record, the browser streams the microphone to it in half-second frames and the words appear in a live line within a second or two. The saved 20-second lines are cut from the same stream. A chunk the stream hasn't covered after 5 seconds is transcribed the old way: by Groq if a key is set (and `SCRIBE_STT` isn't `local`), otherwise by the local sidecar. The first run downloads the model (the Q8_0 file) from Hugging Face.
+- **Whisper (chunk by chunk).** Scribe as it worked before Parakeet. `stt/whisper_server.py` runs [mlx-whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper) through [uv](https://docs.astral.sh/uv/). First run, uv builds the environment (about a minute) and the model downloads (`whisper-large-v3-turbo` is about 1.6 GB; `whisper-base-mlx` is under 200 MB and noticeably less accurate). Whisper's bias prompt is passed as `initial_prompt`, so the term list works the same as on Groq.
+- **Groq (cloud).** Nothing runs locally. Offered only when `GROQ_API_KEY` is set.
 
-First run costs: uv builds the environment (about a minute) and the model downloads from Hugging Face (`whisper-large-v3-turbo` is about 1.6 GB; `whisper-base-mlx` is under 200 MB and noticeably less accurate). Both are cached after that. Whisper's bias prompt is passed through as `initial_prompt`, so the term list and trailing transcript work the same locally as on Groq.
+Only one local model runs at a time, because 8 GB can't hold both next to Chrome. Switching stops the running sidecar and starts the other, which takes a few seconds. Each session records which engine it used in `session.json`.
 
-Whisper loop artefacts ("thanks for watching" repeated six times at the end of a quiet chunk, a single word stuck on repeat) are collapsed before a line is written, on both engines. That pass is ported from Voicebox's transcript refinement.
+**The readout.** The recording bar shows a line like `Parakeet · 410 MB · Load: normal`.
 
-`SCRIBE_STT=local` makes it local-only and lets you leave `GROQ_API_KEY` empty. `SCRIBE_STT=groq` restores the original behaviour and never starts the sidecar. The cost estimate in `meta.json` still assumes Groq's list price; a local session's real cost is zero.
+- Memory is the sidecar's own `phys_footprint`, the figure in Activity Monitor's Memory column. It includes GPU buffers, which plain resident memory leaves out. It shows a dash on Groq.
+- Load comes from macOS's memory pressure level and from how far transcription is behind. `normal` means normal pressure and under 5 seconds behind. `heavy` means warning pressure or more than 5 seconds behind. `critical` means critical pressure, and adds a line suggesting Groq for the next recording. On Parakeet, "behind" is the gap between audio received and the stream's settled point; on Whisper and Groq it is the age of the oldest chunk still waiting.
+- The browser refreshes it every 5 seconds while the page is visible.
+
+The sidecar's footprint grew about 4.3 MB a minute in the spike's hour-long replay, so the Parakeet sidecar restarts its stream after every 20 minutes of audio, carrying on from the current position.
+
+Whisper loop artefacts ("thanks for watching" repeated six times at the end of a quiet chunk, a single word stuck on repeat) are collapsed before a line is written, on every engine. That pass is ported from Voicebox's transcript refinement.
+
+`SCRIBE_STT=local` makes it local-only and lets you leave `GROQ_API_KEY` empty. `SCRIBE_STT=groq` runs nothing locally and forces the Groq choice. `SCRIBE_STREAM=false` keeps Parakeet but turns off the live stream, so it works chunk by chunk. The cost estimate in `meta.json` still assumes Groq's list price; a local session's real cost is zero.
 
 ## Configuration
 
@@ -123,9 +142,11 @@ All of these live in `.env`, with defaults from `.env.example`:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GROQ_API_KEY` | (required unless `SCRIBE_STT=local`) | Groq API key, used for cloud Whisper transcription and as the fallback in `auto`. |
-| `SCRIBE_STT` | `auto` | Speech-to-text engine. `auto` sends each chunk to local Whisper once it is loaded and to Groq until then; `local` is local only; `groq` is cloud only. |
-| `SCRIBE_LOCAL_STT_PORT` | `4748` | Loopback port the Whisper sidecar listens on. |
-| `SCRIBE_LOCAL_MODEL` | `mlx-community/whisper-large-v3-turbo` | Hugging Face repo of the MLX Whisper weights the sidecar loads. |
+| `SCRIBE_STT` | `auto` | What the local engines may fall back to. `auto` sends each chunk to the local engine once it is loaded and to Groq until then; `local` is local only; `groq` is cloud only, runs no sidecar and forces the Groq choice in the picker. Which local engine is the picker's job. |
+| `SCRIBE_LOCAL_STT_PORT` | `4748` | Loopback port the local sidecar listens on (Parakeet or Whisper, never both at once). |
+| `SCRIBE_LOCAL_MODEL` | `mlx-community/whisper-large-v3-turbo` | Hugging Face repo of the MLX Whisper weights. Whisper only; Parakeet ignores it. |
+| `SCRIBE_PARAKEET_MODEL` | `handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf@7e948f21b7bdbac698d3318db9d350f1096f3b6c` | Parakeet weights as `repo/file.gguf@revision`. All three parts are required, so a re-upload upstream can't change what runs. |
+| `SCRIBE_STREAM` | `true` | `false` turns off the live stream: Parakeet then transcribes chunk by chunk, with no live line. |
 | `ANTHROPIC_API_KEY` | (required) | Anthropic API key, used for summarisation. |
 | `SCRIBE_CHUNK_SECONDS` | `20` | Target length of each audio chunk before it's sent for transcription. |
 | `SCRIBE_SUMMARY_INTERVAL_MINUTES` | `5` | How often the running summary is regenerated. |
@@ -173,7 +194,7 @@ The live suites make real API calls and spend real money (a few cents at most pe
 
 ## Known limitations
 
-**Latency floor of roughly 20-25 seconds.** Groq's speech-to-text API is batch, not streaming: you send a complete audio file and get a complete transcript back. There's no way to get a partial transcript mid-chunk. So the first line of transcript can only appear once the first chunk (sized by `SCRIBE_CHUNK_SECONDS`, default 20s) has finished recording and made a round trip to Groq. Making the chunk shorter would lower this floor but increase the number of API calls and the chance of cutting a word in half.
+**Latency floor of roughly 20-25 seconds, except on Parakeet's live line.** The live line shows words within a second or two, but the saved lines still come in 20-second chunks. On Whisper and Groq the floor applies to everything. Groq's speech-to-text API is batch, not streaming: you send a complete audio file and get a complete transcript back. There's no way to get a partial transcript mid-chunk. So the first line of transcript can only appear once the first chunk (sized by `SCRIBE_CHUNK_SECONDS`, default 20s) has finished recording and made a round trip to Groq. Making the chunk shorter would lower this floor but increase the number of API calls and the chance of cutting a word in half.
 
 **Chunked transcription is less accurate than one long file.** Whisper does better with more context: a single 90-minute file gives it the whole lecture's vocabulary and phrasing to lean on, where a 20-second chunk only has the trailing transcript text passed as a bias prompt. This is a deliberate trade for low latency. Because the raw audio is kept on disk (`audio/NNNN.wav`, unless `SCRIBE_KEEP_AUDIO=false`), a full, more accurate re-transcription from the concatenated audio is always technically possible after the fact, the same way it would be for any recording you have the file for. Scribe does not do this for you, and it could not do it as one request even if it tried: Groq caps uploads at 25 MB, and Scribe's 16 kHz mono 16-bit audio runs about 1.92 MB per minute, so a 90-minute lecture is roughly 172 MB, well past the limit. A real re-transcription would mean re-chunking and re-running the whole lecture through Groq by hand, outside the app. The live transcript is optimised for immediacy, not for being the final word.
 
@@ -194,3 +215,13 @@ The checks below need a real person talking into a real microphone; they could n
 - **Browser capture end to end.** The full path from a real `getUserMedia` mic stream through the AudioWorklet, downsampler, and silence-point chunker, running live in a browser tab for 90+ seconds. The server-side pipeline (chunk upload → Groq → transcript → summary → SSE → DOM) was verified directly by posting real synthesised-speech audio chunks straight to the API, which proves the server half but not the capture half.
 - **The UI's auto-scroll behaviour.** Scrolling up during a live recording to confirm "Jump to live" appears and works, per Step 3.4 of the original task brief.
 - **A live "kill the server mid-recording" test against a real browser tab.** The reasoning in Session.ingestChunk and the uploader's queue/drop logic were read and are sound, but watching an actual recording tab survive a server restart, with the status line reporting queued or dropped chunks, has not been observed first-hand.
+
+## Not yet verified
+
+These have not been run against the real thing:
+
+- A real microphone in a real lecture with Parakeet. Everything so far used recorded audio or test doubles.
+- An hour-long live session. Only the spike's file replay ran for an hour, at real-time pace.
+- Whether the 20-minute stream restart actually brings memory back to its starting level. The spike measured the growth, not the restart.
+- The model download when it isn't already cached. It was cached throughout development.
+- Accuracy with a course glossary passed as vocabulary. The spike's session had no glossary, and in it Parakeet was no more accurate than Whisper.
