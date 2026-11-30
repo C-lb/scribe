@@ -151,19 +151,81 @@ describe("createStreamer", () => {
     expect(sockets).toHaveLength(4);
   });
 
-  it("does not retry an upgrade the server refused (closed before it opened)", () => {
+  for (const code of [1001, 1006]) {
+    it(`survives a server restart (${code}, then refused while down) and resumes at the current offset`, () => {
+      vi.useFakeTimers();
+      const { sockets, connect } = fakeSockets();
+      const streamer = createStreamer({ sessionId: "s", connect });
+      sockets[0].open();
+      let offset = 0;
+      const pushFor = (ms) => {
+        // 16 samples per ms of audio, as the recorder would hand them over.
+        for (let t = 0; t < ms; t += 50) {
+          streamer.push(ramp(offset, 800), offset);
+          offset += 800;
+          vi.advanceTimersByTime(50);
+        }
+      };
+      pushFor(1000);
+      // The server goes down: 1001 on a graceful stop, 1006 on a crash.
+      sockets[0].drop(code);
+      const waits = [];
+      let since = 0;
+      let count = sockets.length;
+      const tick = () => {
+        streamer.push(ramp(offset, 800), offset);
+        offset += 800;
+        vi.advanceTimersByTime(50);
+        since += 50;
+        if (sockets.length !== count) {
+          waits.push(since);
+          since = 0;
+          count = sockets.length;
+          return true;
+        }
+        return false;
+      };
+      // Two retries land while the server is still down: closed, never opened.
+      for (let refused = 0; refused < 2; refused += 1) {
+        while (!tick()) if (since > 60000) throw new Error("never retried");
+        sockets[sockets.length - 1].drop(1006);
+      }
+      // Back up: the third retry opens.
+      while (!tick()) if (since > 60000) throw new Error("never retried");
+      const socket = sockets[sockets.length - 1];
+      socket.open();
+      expect(waits).toEqual([500, 1000, 2000]);
+      expect(socket.texts()[0]).toEqual({ startSample: offset });
+      streamer.push(ramp(offset, 8000), offset);
+      expect(socket.frames()[0][0]).toBe(offset);
+    });
+  }
+
+  it("keeps retrying a socket that never opens, at the 5 s ceiling, until close", () => {
     vi.useFakeTimers();
     const { sockets, connect } = fakeSockets();
-    createStreamer({ sessionId: "s", connect });
-    // A 404 on upgrade reaches the page only as a close with no open before it.
-    sockets[0].drop(1006);
+    const streamer = createStreamer({ sessionId: "s", connect });
+    sockets[0].drop(1006); // refused before it ever opened
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+    for (const wait of [1000, 2000, 5000, 5000, 5000]) {
+      sockets[sockets.length - 1].drop(1006);
+      const before = sockets.length;
+      vi.advanceTimersByTime(wait - 1);
+      expect(sockets).toHaveLength(before);
+      vi.advanceTimersByTime(1);
+      expect(sockets).toHaveLength(before + 1);
+    }
+    sockets[sockets.length - 1].drop(1006);
+    streamer.close();
+    const before = sockets.length;
     vi.advanceTimersByTime(60000);
-    expect(sockets).toHaveLength(1);
+    expect(sockets).toHaveLength(before);
   });
 
   it("does not reconnect after a clean finish, a replacement or a bad start", () => {
     vi.useFakeTimers();
-    for (const code of [1000, 1001, 1008, 4000]) {
+    for (const code of [1000, 1008, 4000]) {
       const { sockets, connect } = fakeSockets();
       createStreamer({ sessionId: "s", connect });
       sockets[0].open();

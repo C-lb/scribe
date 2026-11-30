@@ -20,10 +20,13 @@
  */
 
 /** Close codes after which a reconnect would be wrong:
- *  1000 the stream finished, 1001 the server is shutting down,
+ *  1000 the stream finished,
  *  1008 the relay rejected our start message (a retry would repeat it),
- *  4000 a newer socket for this session took over. */
-const TERMINAL_CODES = new Set([1000, 1001, 1008, 4000]);
+ *  4000 a newer socket for this session took over.
+ *  1001 (server shutting down) is deliberately NOT here: the server restores
+ *  live sessions on restart and expects the page to reopen the stream, or
+ *  every later chunk waits out its take() timeout. */
+const TERMINAL_CODES = new Set([1000, 1008, 4000]);
 
 /** How long to wait for the relay's own close after `finish` before closing
  *  the socket ourselves. The relay gives up at 3 s. */
@@ -36,6 +39,8 @@ const FINISH_GRACE_MS = 5000;
  * @param backoffMs     waits between reconnects, the last one repeating. This
  *                      is the only thing between a stuck sidecar and a
  *                      reconnect storm: the relay has no backoff of its own.
+ *                      Retries go on for as long as the recording is live;
+ *                      only close() ends them.
  * @param healthyMs     a socket that stayed open this long counts as healthy,
  *                      so the next failure starts the backoff over. A socket
  *                      that opens and is dropped at once (sidecar lost) does
@@ -60,8 +65,8 @@ export function createStreamer({
   let openedAt = 0;
   let attempt = 0;
   let retryTimer = null;
-  /** Set once streaming is over for good: closed by the page, refused by the
-   *  server, or ended with a terminal code. */
+  /** Set once streaming is over for good: closed by the page, a connect that
+   *  throws, or a terminal close code. */
   let done = false;
   let finished = false;
 
@@ -113,15 +118,15 @@ export function createStreamer({
       open = false;
       fill = 0;
       if (done) return;
-      const code = event?.code;
-      // A browser sees a refused upgrade (404: streaming off, session not
-      // live) only as a close that never opened. Retrying it would just ask
-      // again every 5 s for the rest of the lecture.
-      if (!opened || TERMINAL_CODES.has(code)) {
+      // A close that never opened is a server that is down or restarting
+      // (the page never asks when streaming is off), so it retries like any
+      // other loss. Only a socket that actually opened and stayed up long
+      // enough resets the backoff; a down server climbs to the 5 s ceiling.
+      if (TERMINAL_CODES.has(event?.code)) {
         done = true;
         return;
       }
-      if (Date.now() - openedAt >= healthyMs) attempt = 0;
+      if (opened && Date.now() - openedAt >= healthyMs) attempt = 0;
       scheduleRetry();
     };
 
